@@ -13,6 +13,13 @@ contextBridge.exposeInMainWorld('housingApp', {
   // Opens the native print dialog (with preview). The UI's print CSS owns
   // A4 portrait / frame / selection rules, same as the frozen app.
   print: () => ipcRenderer.invoke('housing:print'),
+  // Drive desktop OAuth (main process): sign-in opens the system browser;
+  // only a short-lived access token crosses this bridge. Refresh token /
+  // client secret stay encrypted in the main process (safeStorage).
+  driveSignIn: () => ipcRenderer.invoke('housing:drive-sign-in'),
+  driveAccessToken: (force) => ipcRenderer.invoke('housing:drive-access-token', !!force),
+  driveStatus: () => ipcRenderer.invoke('housing:drive-status'),
+  driveSignOut: () => ipcRenderer.invoke('housing:drive-sign-out'),
   // Update banner («فيه تحديث جديد»): main sends this only when a newer
   // version is known. Stub for now — see checkForUpdatesStub in main.js.
   onUpdateAvailable: (callback) => {

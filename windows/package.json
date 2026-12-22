@@ -1,1 +1,57 @@
-{"author":"Ahmed","build":{"appId":"com.ahmed.housing","directories":{"output":"dist"},"files":["main.js","preload.js","www/**","package.json"],"nsis":{"allowToChangeInstallationDirectory":true,"createDesktopShortcut":true,"createStartMenuShortcut":true,"deleteAppDataOnUninstall":false,"oneClick":false,"perMachine":false,"shortcutName":"المهندس لخدمات الإسكان"},"productName":"المهندس لخدمات الإسكان","win":{"artifactName":"HousingApp-Setup-${version}.${ext}","icon":"assets/icon.ico","target":[{"arch":["x64"],"target":"nsis"}]}},"description":"المهندس لخدمات الإسكان — Windows desktop wrapper (Electron). Code only; contains NO client data.","devDependencies":{"electron":"^33.2.0","electron-builder":"^25.1.8"},"license":"UNLICENSED","main":"main.js","name":"ahmed-housing-windows","private":true,"scripts":{"check":"node --check main.js && node --check preload.js && node --check scripts/copy-shell.mjs","copy-shell":"node scripts/copy-shell.mjs","dist":"npm run copy-shell && electron-builder --win nsis --x64","pack":"npm run copy-shell && electron-builder --win --dir --x64","start":"electron ."},"version":"0.1.0"}
+{
+  "author": "Ahmed",
+  "build": {
+    "appId": "com.ahmed.housing",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "oauth-desktop.js",
+      "www/**",
+      "package.json"
+    ],
+    "nsis": {
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "deleteAppDataOnUninstall": false,
+      "oneClick": false,
+      "perMachine": false,
+      "shortcutName": "المهندس لخدمات الإسكان",
+      "installerIcon": "assets/icon.ico",
+      "uninstallerIcon": "assets/icon.ico"
+    },
+    "productName": "المهندس لخدمات الإسكان",
+    "win": {
+      "artifactName": "HousingApp-Setup-${version}.${ext}",
+      "icon": "assets/icon.ico",
+      "target": [
+        {
+          "arch": [
+            "x64"
+          ],
+          "target": "nsis"
+        }
+      ]
+    }
+  },
+  "description": "المهندس لخدمات الإسكان — Windows desktop wrapper (Electron). Code only; contains NO client data.",
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "license": "UNLICENSED",
+  "main": "main.js",
+  "name": "ahmed-housing-windows",
+  "private": true,
+  "scripts": {
+    "check": "node --check main.js && node --check preload.js && node --check oauth-desktop.js && node --check scripts/copy-shell.mjs",
+    "copy-shell": "node scripts/copy-shell.mjs",
+    "dist": "npm run copy-shell && electron-builder --win nsis --x64",
+    "pack": "npm run copy-shell && electron-builder --win --dir --x64",
+    "start": "electron ."
+  },
+  "version": "0.1.1"
+}

@@ -1,11 +1,14 @@
 (function () {
 'use strict';
-/* المهندس لخدمات الإسكان — Drive sync UI (PWA / web shell).
+/* المهندس لخدمات الإسكان — Drive sync UI (PWA / web shell / Windows app).
  *
- * Sign-in: Google Identity Services token flow with the Web Client ID,
- * scope drive.file ONLY. The access token lives in memory only and is
- * never persisted. Ahmed signs in himself; no password/secret/code is
- * ever asked for or stored here. Drive only ever sees ciphertext
+ * Sign-in: on the web, Google Identity Services token flow with the Web
+ * Client ID. In the Windows (Electron) app, the main process runs the
+ * desktop installed-app OAuth (system browser + loopback + PKCE) and
+ * hands this UI only a short-lived access token via the preload bridge;
+ * GIS popups do not work from file:// and are never attempted there.
+ * Scope drive.file ONLY. Ahmed signs in himself; no password/secret/code
+ * is ever asked for or stored here. Drive only ever sees ciphertext
  * (vault.enc + dated backups) via the tested sync engine.
  *
  * Client attachments (IndexedDB files) are NOT synced yet — records
@@ -42,6 +45,8 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g,
   (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
+const desktopBridge = (window.housingApp && window.housingApp.isElectron
+  && typeof window.housingApp.driveSignIn === 'function') ? window.housingApp : null;
 let token = null;          // {access_token, expiresAt} memory only
 let tokenClient = null;
 let gisLoading = null;
@@ -102,7 +107,7 @@ function loadGis() {
 // Preload GIS + modules at boot so a later click opens the Google
 // popup synchronously inside the user gesture; awaiting loads first
 // loses the gesture and Edge blocks the popup with no window at all.
-loadGis().catch(() => {});
+if (!desktopBridge) loadGis().catch(() => {}); // GIS is web-only
 
 /** GIS token flow. Must be called from a user gesture for the popup. */
 function gisError(err) {
@@ -124,7 +129,23 @@ function gisError(err) {
   return e;
 }
 
+function desktopResult(r) {
+  if (r && r.ok && r.accessToken) {
+    token = { access_token: r.accessToken, expiresAt: r.expiresAt || (Date.now() + 3600_000) };
+    return token.access_token;
+  }
+  const e = new Error((r && r.message)
+    || 'تعذّر تسجيل دخول Drive — حاول تاني، ولو اتكررت ابعت صورة الشاشة دي لسند');
+  e.diag = 'desktop ' + ((r && r.code) || 'unknown');
+  throw e;
+}
+
 async function requestToken(forcePrompt) {
+  if (desktopBridge) {
+    // System-browser sign-in in the main process (silent refresh when a
+    // stored session exists). No GIS popup on desktop, ever.
+    return desktopResult(await desktopBridge.driveSignIn());
+  }
   // Fast path when preloaded: no awaits before requestAccessToken, so
   // the popup opens inside the click gesture and is not blocked.
   if (!GOOGLE_OAUTH || !gisReady) { await loadModules(); await loadGis(); }
@@ -150,15 +171,20 @@ async function requestToken(forcePrompt) {
 }
 
 async function getAccessToken(forceRefresh) {
-  if (!forceRefresh && token && Date.now() < token.expiresAt) {
+  if (!forceRefresh && token && token.access_token && Date.now() < token.expiresAt) {
     return token.access_token;
+  }
+  if (desktopBridge) {
+    return desktopResult(await desktopBridge.driveAccessToken(!!forceRefresh));
   }
   return requestToken(!!forceRefresh);
 }
 
 async function signIn() {
   try {
-    setStatus('syncing', 'فتح تسجيل دخول Google…');
+    setStatus('syncing', desktopBridge
+      ? 'هيفتح المتصفح لتسجيل دخول Google — كمّل هناك وارجع للبرنامج…'
+      : 'فتح تسجيل دخول Google…');
     await requestToken(false);
     await syncNow();
   } catch (e) {
@@ -168,7 +194,8 @@ async function signIn() {
 }
 
 function signOut() {
-  if (token && window.google && google.accounts.oauth2.revoke) {
+  if (desktopBridge) desktopBridge.driveSignOut().catch(() => {});
+  else if (token && window.google && google.accounts.oauth2.revoke) {
     try { google.accounts.oauth2.revoke(token.access_token, () => {}); } catch (e) {}
   }
   token = null;
@@ -182,8 +209,9 @@ async function syncNow() {
   // the real Drive sync; only an actual fetch failure means offline.
   // Missing/expired token: sign in first, straight from the click, so
   // the Google popup opens inside the user gesture (a refresh deep in
-  // the adapter call stack loses the gesture and gets blocked).
-  if (!token || Date.now() >= token.expiresAt) { await signIn(); return; }
+  // the adapter call stack loses the gesture and gets blocked). On
+  // desktop the main process refreshes silently or opens the browser.
+  if (!token || !token.access_token || Date.now() >= token.expiresAt) { await signIn(); return; }
   syncing = true;
   setStatus('syncing');
   try {
@@ -192,7 +220,7 @@ async function syncNow() {
     stampMem(m);
     const mt = m[SYNC_META_KEY];
     const drive = new GoogleDriveAdapter({
-      clientId: GOOGLE_OAUTH.webClientId,
+      clientId: desktopBridge ? GOOGLE_OAUTH.desktopClientId : GOOGLE_OAUTH.webClientId,
       getAccessToken,
     });
     const engine = await window.__vault.createSyncEngine(drive, {
@@ -365,6 +393,16 @@ window.addEventListener('online', () => {
   if (token && unlocked()) syncNow();
   else setStatus(token ? 'waiting' : 'signed-out');
 });
+if (desktopBridge) {
+  desktopBridge.driveStatus().then((r) => {
+    if (r && r.ok && r.signedIn && !token) {
+      // Session exists in the main process; access token fetched lazily
+      // on first sync (silent refresh, no browser unless it expired).
+      token = { access_token: null, expiresAt: r.expiresAt || 0 };
+      setStatus('waiting');
+    }
+  }).catch(() => {});
+}
 setInterval(render, 1500);
 if (document.body) mount();
 else document.addEventListener('DOMContentLoaded', mount);

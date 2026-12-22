@@ -20,9 +20,10 @@
  *    always contains www/. If ../src/index.html does not exist yet, the
  *    placeholder stays and the build still succeeds.
  */
-const { app, BrowserWindow, Menu, dialog, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, safeStorage, shell } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
+const { DesktopDriveAuth, createCredentialStore } = require('./oauth-desktop');
 
 const APP_TITLE = 'المهندس لخدمات الإسكان';
 const isDev = !app.isPackaged;
@@ -161,6 +162,61 @@ ipcMain.handle('housing:print', () => {
   return true;
 });
 ipcMain.handle('housing:app-version', () => app.getVersion());
+
+/**
+ * Drive sign-in (desktop installed-app OAuth — see oauth-desktop.js).
+ * The refresh token (and the client secret, ONLY if Google demands it
+ * and Ahmed picks his downloaded JSON himself) live encrypted with
+ * safeStorage in userData. The renderer only ever receives a short-lived
+ * access token over IPC; secrets never reach it or the repo.
+ */
+let driveAuth = null;
+function getDriveAuth() {
+  if (driveAuth) return driveAuth;
+  const credFile = path.join(app.getPath('userData'), 'drive-auth.bin');
+  const store = createCredentialStore({
+    readBlob: () => (fs.existsSync(credFile) ? fs.readFileSync(credFile) : null),
+    writeBlob: (blob) => {
+      if (!blob) { fs.rmSync(credFile, { force: true }); return; }
+      fs.writeFileSync(credFile, blob, { mode: 0o600 });
+    },
+    encrypt: (text) => {
+      if (!safeStorage.isEncryptionAvailable()) {
+        throw new Error('تشفير ويندوز مش متاح على الجهاز ده — ما قدرناش نحفظ تسجيل دخول Drive بأمان');
+      }
+      return safeStorage.encryptString(text);
+    },
+    decrypt: (blob) => safeStorage.decryptString(blob),
+  });
+  driveAuth = new DesktopDriveAuth({
+    store,
+    openExternal: (url) => shell.openExternal(url),
+    pickClientSecret: async () => {
+      const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+        title: 'اختار ملف client_secret اللي نزّلته من Google Cloud',
+        properties: ['openFile'],
+        filters: [{ name: 'JSON', extensions: ['json'] }],
+      });
+      if (canceled || !filePaths.length) return null;
+      return fs.readFileSync(filePaths[0], 'utf8');
+    },
+  });
+  return driveAuth;
+}
+
+// IPC results are {ok, ...} so Arabic diagnostics survive to the UI
+// (thrown IPC errors lose their message shape).
+const driveCall = (fn) => async (_event, arg) => {
+  try {
+    return { ok: true, ...(await fn(getDriveAuth(), arg)) };
+  } catch (e) {
+    return { ok: false, code: e.code || 'error', message: e.message || String(e) };
+  }
+};
+ipcMain.handle('housing:drive-sign-in', driveCall((auth) => auth.signIn()));
+ipcMain.handle('housing:drive-access-token', driveCall((auth, force) => auth.getAccessToken(!!force)));
+ipcMain.handle('housing:drive-status', driveCall(async (auth) => auth.status()));
+ipcMain.handle('housing:drive-sign-out', driveCall(async (auth) => auth.signOut()));
 
 /**
  * Auto-update — DESIGN STUB ONLY, no network calls.
