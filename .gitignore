@@ -1,0 +1,10 @@
+# Never commit client data or secrets to this public repo
+frozen-final*
+housing-customers*
+*.keystore
+*password*
+client_secret*
+*.apk
+node_modules/
+dist/
+windows/dist/
