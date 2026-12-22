@@ -45,8 +45,40 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g,
   (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
+/* Native bridges: Electron preload (Windows) or Android JavascriptInterface.
+ * Both expose driveSignIn/driveAccessToken/driveSignOut/driveStatus and hand
+ * this UI only a short-lived access token; refresh tokens stay native. */
+function androidBridge() {
+  const native = window.AndroidDrive;
+  if (!native || typeof native.driveSignIn !== 'function') return null;
+  let seq = 0;
+  const pending = new Map();
+  window.__androidDriveCb = (id, json) => {
+    const p = pending.get(id);
+    if (!p) return;
+    pending.delete(id);
+    try { p.resolve(JSON.parse(json)); } catch (e) { p.reject(e); }
+  };
+  const call = (method, arg) => new Promise((resolve, reject) => {
+    const id = ++seq;
+    pending.set(id, { resolve, reject });
+    try { native[method](id, arg === undefined ? '' : String(arg)); }
+    catch (e) { pending.delete(id); reject(e); }
+    setTimeout(() => {
+      if (pending.delete(id)) reject(new Error('تسجيل دخول Drive أخد وقت طويل — حاول تاني'));
+    }, 5 * 60 * 1000);
+  });
+  return {
+    isAndroid: true,
+    driveSignIn: () => call('driveSignIn'),
+    driveAccessToken: (force) => call('driveAccessToken', force ? '1' : ''),
+    driveSignOut: () => call('driveSignOut'),
+    driveStatus: () => call('driveStatus'),
+  };
+}
 const desktopBridge = (window.housingApp && window.housingApp.isElectron
-  && typeof window.housingApp.driveSignIn === 'function') ? window.housingApp : null;
+  && typeof window.housingApp.driveSignIn === 'function')
+  ? window.housingApp : androidBridge();
 let token = null;          // {access_token, expiresAt} memory only
 let tokenClient = null;
 let gisLoading = null;
@@ -220,7 +252,9 @@ async function syncNow() {
     stampMem(m);
     const mt = m[SYNC_META_KEY];
     const drive = new GoogleDriveAdapter({
-      clientId: desktopBridge ? GOOGLE_OAUTH.desktopClientId : GOOGLE_OAUTH.webClientId,
+      clientId: desktopBridge
+        ? (desktopBridge.isAndroid ? GOOGLE_OAUTH.androidClientId : GOOGLE_OAUTH.desktopClientId)
+        : GOOGLE_OAUTH.webClientId,
       getAccessToken,
     });
     const engine = await window.__vault.createSyncEngine(drive, {

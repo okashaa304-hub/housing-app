@@ -66,7 +66,10 @@ export function buildDesktopAuthUrl({ port, state, codeChallenge, clientId = GOO
   });
 }
 
-export const ANDROID_REDIRECT_URI = `${GOOGLE_OAUTH.androidPackage}:/oauth2redirect`;
+// Google requires the reverse-client-ID scheme for Android browser OAuth;
+// a package-name scheme is rejected with 400 invalid_request.
+export const ANDROID_REDIRECT_URI =
+  'com.googleusercontent.apps.1062990595339-t6psoi59b5meavlr99kcujkjfouef39q:/oauth2redirect';
 
 export function buildAndroidAuthUrl({ state, codeChallenge, clientId = GOOGLE_OAUTH.androidClientId }) {
   return buildAuthUrl({ clientId, redirectUri: ANDROID_REDIRECT_URI, state, codeChallenge });

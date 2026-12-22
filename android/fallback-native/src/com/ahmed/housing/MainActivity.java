@@ -42,14 +42,18 @@ import javax.crypto.spec.GCMParameterSpec;
  * WebView shell serving the shared app (app/src) from assets over
  * https://localhost/ (secure context: IndexedDB + ES modules work).
  * Drive sign-in: system browser + PKCE with the Android OAuth client
- * (package + registered signing SHA-1), redirect com.ahmed.housing:/oauth2redirect.
+ * (package + registered signing SHA-1), redirect com.googleusercontent.apps.1062990595339-t6psoi59b5meavlr99kcujkjfouef39q:/oauth2redirect.
+ * NOTE: Google disables custom URI schemes by default on new Android
+ * clients; Ahmed must enable "Custom URI scheme" in Advanced Settings
+ * of the housing-android OAuth client, else Google returns 400
+ * invalid_request before consent. PKCE protects the code exchange.
  * Refresh token encrypted with AndroidKeyStore; UI gets access token only.
  * Scope drive.file ONLY. No client secret (Android clients have none).
  */
 public class MainActivity extends Activity {
     private static final String CLIENT_ID =
         "1062990595339-t6psoi59b5meavlr99kcujkjfouef39q.apps.googleusercontent.com";
-    private static final String REDIRECT = "com.ahmed.housing:/oauth2redirect";
+    private static final String REDIRECT = "com.googleusercontent.apps.1062990595339-t6psoi59b5meavlr99kcujkjfouef39q:/oauth2redirect";
     private static final String SCOPE = "https://www.googleapis.com/auth/drive.file";
     private static final String PREFS = "drive_oauth";
     private static final int FILE_CHOOSER = 42;
@@ -154,7 +158,7 @@ public class MainActivity extends Activity {
     private void handleOAuthIntent(Intent intent) {
         if (intent == null || intent.getData() == null) return;
         Uri u = intent.getData();
-        if (!"com.ahmed.housing".equals(u.getScheme())) return;
+        if (!REDIRECT.startsWith(u.getScheme() + ":")) return; // reversed-client-id scheme
         String code = u.getQueryParameter("code");
         String state = u.getQueryParameter("state");
         String error = u.getQueryParameter("error");
