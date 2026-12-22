@@ -85,7 +85,8 @@ export function parseAuthRedirect(url, expectedState) {
 }
 
 async function tokenRequest(params, fetchImpl) {
-  const res = await fetchImpl(TOKEN_ENDPOINT, {
+  const doFetch = fetchImpl || ((...args) => fetch(...args));
+  const res = await doFetch(TOKEN_ENDPOINT, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams(params).toString(),
@@ -102,7 +103,7 @@ async function tokenRequest(params, fetchImpl) {
   };
 }
 
-export function exchangeCode({ code, redirectUri, codeVerifier, clientId, clientSecret, fetchImpl = fetch }) {
+export function exchangeCode({ code, redirectUri, codeVerifier, clientId, clientSecret, fetchImpl }) {
   const params = {
     grant_type: 'authorization_code',
     code,
@@ -114,7 +115,7 @@ export function exchangeCode({ code, redirectUri, codeVerifier, clientId, client
   return tokenRequest(params, fetchImpl);
 }
 
-export function refreshAccessToken({ refreshToken, clientId, clientSecret, fetchImpl = fetch }) {
+export function refreshAccessToken({ refreshToken, clientId, clientSecret, fetchImpl }) {
   const params = { grant_type: 'refresh_token', refresh_token: refreshToken, client_id: clientId };
   if (clientSecret) params.client_secret = clientSecret;
   return tokenRequest(params, fetchImpl);
@@ -123,7 +124,7 @@ export function refreshAccessToken({ refreshToken, clientId, clientSecret, fetch
 /** In-memory token holder; persistence (encrypted, on-device) is the wrapper's job. */
 export class TokenManager {
   #tokens = null;
-  constructor({ clientId, clientSecret, fetchImpl = fetch, now = () => Date.now() }) {
+  constructor({ clientId, clientSecret, fetchImpl, now = () => Date.now() }) {
     this.clientId = clientId;
     this.clientSecret = clientSecret || null;
     this.fetchImpl = fetchImpl;

@@ -352,6 +352,7 @@ export class SyncEngine {
         return {
           status: 'offline', uploaded: false, backupName: null,
           conflicts: this.conflicts, restarts,
+          diag: e.diag || e.message || '',
         };
       }
       if (e && e.code === 'REVISION_CONFLICT') {

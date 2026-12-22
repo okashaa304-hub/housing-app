@@ -76,8 +76,10 @@ function setStatus(next, note = '') {
   status = next; statusNote = note; render();
 }
 
+let gisReady = false;
 function loadGis() {
   if (window.google && google.accounts && google.accounts.oauth2) {
+    gisReady = true;
     return Promise.resolve();
   }
   if (!gisLoading) {
@@ -85,18 +87,47 @@ function loadGis() {
       const s = document.createElement('script');
       s.src = 'https://accounts.google.com/gsi/client';
       s.async = true;
-      s.onload = res;
-      s.onerror = () => rej(new Error('تعذّر تحميل تسجيل دخول Google — اتأكد من النت'));
+      s.onload = () => { gisReady = true; res(); };
+      s.onerror = () => {
+        gisLoading = null; // allow retry on next click
+        const e = new Error('تعذّر تحميل تسجيل دخول Google (accounts.google.com) — اتأكد من النت أو إن مفيش مانع إعلانات بيحجبه');
+        e.diag = 'GIS script load failed';
+        rej(e);
+      };
       document.head.appendChild(s);
     });
   }
   return gisLoading;
 }
+// Preload GIS + modules at boot so a later click opens the Google
+// popup synchronously inside the user gesture; awaiting loads first
+// loses the gesture and Edge blocks the popup with no window at all.
+loadGis().catch(() => {});
 
 /** GIS token flow. Must be called from a user gesture for the popup. */
+function gisError(err) {
+  // Precise, screenshot-friendly diagnostic; no token/secret involved.
+  const type = (err && (err.type || err.error)) || 'unknown';
+  const msgs = {
+    popup_failed_to_open:
+      'المتصفح منع نافذة تسجيل دخول Google — اسمح بالنوافذ المنبثقة (Pop-ups) للموقع ده من أيقونة القفل جنب العنوان، وبعدين دوس تسجيل دخول Drive تاني',
+    popup_closed: 'قفلت نافذة تسجيل الدخول قبل ما تكمل — دوس تسجيل دخول Drive وحاول تاني',
+    access_denied: 'رفضت صلاحية Drive — دوس تسجيل دخول Drive ووافق على الصلاحية عشان المزامنة تشتغل',
+    invalid_client: 'إعداد عميل الويب في Google مش مظبوط (invalid_client) — ابعت صورة الشاشة دي لسند',
+    unauthorized_client: 'عميل الويب مش مصرّح له بالموقع ده (unauthorized_client) — ابعت صورة الشاشة دي لسند',
+    idpiframe_initialization_failed:
+      'تسجيل دخول Google ما بدأش — جرّب تسمح بالكوكيز والنوافذ المنبثقة للموقع، وبعدين حاول تاني',
+  };
+  const e = new Error(msgs[type]
+    || `تعذّر تسجيل دخول Drive (${type}) — ابعت صورة الشاشة دي لسند`);
+  e.diag = 'GIS ' + type;
+  return e;
+}
+
 async function requestToken(forcePrompt) {
-  await loadModules();
-  await loadGis();
+  // Fast path when preloaded: no awaits before requestAccessToken, so
+  // the popup opens inside the click gesture and is not blocked.
+  if (!GOOGLE_OAUTH || !gisReady) { await loadModules(); await loadGis(); }
   return new Promise((resolve, reject) => {
     tokenClient = google.accounts.oauth2.initTokenClient({
       client_id: GOOGLE_OAUTH.webClientId,
@@ -109,13 +140,10 @@ async function requestToken(forcePrompt) {
           };
           resolve(token.access_token);
         } else {
-          reject(new Error('تسجيل دخول Drive ما كملش'));
+          reject(gisError(resp));
         }
       },
-      error_callback: (err) => reject(new Error(
-        (err && err.type === 'popup_closed')
-          ? 'قفلت نافذة تسجيل الدخول قبل ما تكمل'
-          : 'تعذّر تسجيل دخول Drive')),
+      error_callback: (err) => reject(gisError(err)),
     });
     tokenClient.requestAccessToken({ prompt: forcePrompt ? 'consent' : '' });
   });
@@ -134,6 +162,7 @@ async function signIn() {
     await requestToken(false);
     await syncNow();
   } catch (e) {
+    token = null;
     setStatus('signed-out', e.message || String(e));
   }
 }
@@ -151,7 +180,10 @@ async function syncNow() {
   // Never block on navigator.onLine: it false-negatives on some
   // browsers/networks (seen live in Edge 2026-12-22). Always attempt
   // the real Drive sync; only an actual fetch failure means offline.
-  if (!token) { await signIn(); return; }
+  // Missing/expired token: sign in first, straight from the click, so
+  // the Google popup opens inside the user gesture (a refresh deep in
+  // the adapter call stack loses the gesture and gets blocked).
+  if (!token || Date.now() >= token.expiresAt) { await signIn(); return; }
   syncing = true;
   setStatus('syncing');
   try {
@@ -185,15 +217,20 @@ async function syncNow() {
       setStatus('conflict', `${result.conflicts.length} عميل اتعدّل على الجهازين`);
       showConflicts(result.conflicts);
     } else if (result.status === 'offline') {
-      setStatus('waiting', 'الاتصال بـ Drive فشل — التعديلات محفوظة على الجهاز وهتتزامن بعدين');
+      setStatus('waiting', 'الاتصال بـ Drive فشل — التعديلات محفوظة على الجهاز وهتتزامن بعدين'
+        + (result.diag ? ` [${result.diag}]` : ''));
     } else {
       setStatus('synced', state.lastSyncAt
         ? 'آخر مزامنة ' + new Date(state.lastSyncAt).toLocaleTimeString('ar-EG')
         : '');
     }
   } catch (e) {
-    if (e && e.code === 'DRIVE_OFFLINE') setStatus('waiting', 'الاتصال بـ Drive فشل — التعديلات محفوظة على الجهاز وهتتزامن بعدين');
-    else if (e && e.code === 'WRONG_PASSWORD') {
+    if (e && e.code === 'DRIVE_OFFLINE') {
+      setStatus('waiting', 'الاتصال بـ Drive فشل — التعديلات محفوظة على الجهاز وهتتزامن بعدين'
+        + (e.diag ? ` [${e.diag}]` : ''));
+    } else if (e && e.code === 'DRIVE_API') {
+      setStatus('error', `Drive رد بخطأ ${e.status}${e.reason ? ' (' + e.reason + ')' : ''} — التعديلات محفوظة على الجهاز، ابعت صورة الشاشة دي لسند`);
+    } else if (e && e.code === 'WRONG_PASSWORD') {
       setStatus('error', 'خزنة Drive مش بتتفتح بكلمة سر البرنامج الحالية — البيانات المحلية زي ما هي');
     } else setStatus('error', (e && e.message) || String(e));
   } finally {

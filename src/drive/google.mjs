@@ -12,6 +12,7 @@
 import {
   DRIVE_FOLDER_NAME,
   DRIVE_SCOPE,
+  DriveApiError,
   DriveOfflineError,
   RevisionConflictError,
 } from './adapter.mjs';
@@ -27,13 +28,17 @@ const revisionOf = (f) => f.headRevisionId || String(f.version ?? '');
 export class GoogleDriveAdapter {
   #folderId = null;
 
-  constructor({ clientId = GOOGLE_OAUTH.desktopClientId, getAccessToken, fetchImpl = fetch } = {}) {
+  constructor({ clientId = GOOGLE_OAUTH.desktopClientId, getAccessToken, fetchImpl } = {}) {
     if (typeof getAccessToken !== 'function') {
       throw new TypeError('GoogleDriveAdapter needs getAccessToken from the platform wrapper');
     }
     this.clientId = clientId;
     this.getAccessToken = getAccessToken;
-    this.fetchImpl = fetchImpl;
+    // Never store native fetch unbound: this.fetchImpl(...) would call
+    // it with this=adapter → TypeError «Illegal invocation» in
+    // Chrome/Edge, which looked exactly like being offline
+    // (live bug 2026-12-22). Arrow wrapper keeps the right receiver.
+    this.fetchImpl = fetchImpl || ((...args) => fetch(...args));
     this.scope = DRIVE_SCOPE;
   }
 
@@ -49,7 +54,10 @@ export class GoogleDriveAdapter {
         headers: { ...(options.headers || {}), Authorization: `Bearer ${token}` },
       });
     } catch (e) {
-      if (e instanceof TypeError) throw new DriveOfflineError();
+      if (e instanceof TypeError) {
+        throw new DriveOfflineError(undefined,
+          `${e.name}: ${String(e.message || e).slice(0, 120)}`);
+      }
       throw e;
     }
     if (res.status === 401 && retry) {
@@ -58,7 +66,13 @@ export class GoogleDriveAdapter {
     }
     if (!res.ok) {
       const body = await res.text().catch(() => '');
-      throw new Error(`Drive API ${res.status}: ${body.slice(0, 200)}`);
+      let reason = '';
+      try {
+        const j = JSON.parse(body);
+        reason = j?.error?.errors?.[0]?.reason || j?.error?.status
+          || j?.error?.message || '';
+      } catch { /* non-JSON body: status alone is the diagnostic */ }
+      throw new DriveApiError(res.status, String(reason).slice(0, 120));
     }
     return res;
   }

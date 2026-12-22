@@ -41,10 +41,28 @@ export class RevisionConflictError extends Error {
 }
 
 export class DriveOfflineError extends Error {
-  constructor(message = 'الاتصال بـ Drive فشل') {
+  // diag: short technical cause (e.g. fetch TypeError message) shown in
+  // the UI so a screenshot identifies the failure. Never contains a
+  // token or secret — only the error name/message from fetch itself.
+  constructor(message = 'الاتصال بـ Drive فشل', diag = '') {
     super(message);
     this.name = 'DriveOfflineError';
     this.code = 'DRIVE_OFFLINE';
+    this.diag = diag;
+  }
+}
+
+export class DriveApiError extends Error {
+  // Drive answered with an HTTP error — NOT offline. Carries the status
+  // (401/403/404/…) plus Google's error reason when present, so the UI
+  // can show e.g. «Drive رد بخطأ 403» instead of a generic failure.
+  constructor(status, reason = '') {
+    super(`Drive API ${status}${reason ? ': ' + reason : ''}`);
+    this.name = 'DriveApiError';
+    this.code = 'DRIVE_API';
+    this.status = status;
+    this.reason = reason;
+    this.diag = `HTTP ${status}${reason ? ' ' + reason : ''}`;
   }
 }
 
