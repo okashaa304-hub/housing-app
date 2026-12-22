@@ -53,7 +53,7 @@ let statusNote = '';
 const LABELS = {
   synced: 'متزامن ✔',
   syncing: 'جارٍ المزامنة…',
-  waiting: 'في انتظار النت',
+  waiting: 'في انتظار المزامنة',
   conflict: 'تعارض — محتاج اختيارك',
   paused: 'حدّث التطبيق الأول',
   error: 'حصلت مشكلة في المزامنة',
@@ -148,7 +148,9 @@ function signOut() {
 
 async function syncNow() {
   if (syncing || !unlocked()) return;
-  if (!navigator.onLine) { setStatus('waiting', 'مفيش نت دلوقتي'); return; }
+  // Never block on navigator.onLine: it false-negatives on some
+  // browsers/networks (seen live in Edge 2026-12-22). Always attempt
+  // the real Drive sync; only an actual fetch failure means offline.
   if (!token) { await signIn(); return; }
   syncing = true;
   setStatus('syncing');
@@ -166,7 +168,7 @@ async function syncNow() {
       vault: memToVault(m),
       baseVersions: mt.baseVersions || {},
       dirty: mt.dirty || [],
-      online: navigator.onLine,
+      online: navigator.onLine, // hint only — engine always attempts
     });
     lastEngine = engine;
     const result = await engine.sync();
@@ -183,14 +185,14 @@ async function syncNow() {
       setStatus('conflict', `${result.conflicts.length} عميل اتعدّل على الجهازين`);
       showConflicts(result.conflicts);
     } else if (result.status === 'offline') {
-      setStatus('waiting');
+      setStatus('waiting', 'الاتصال بـ Drive فشل — التعديلات محفوظة على الجهاز وهتتزامن بعدين');
     } else {
       setStatus('synced', state.lastSyncAt
         ? 'آخر مزامنة ' + new Date(state.lastSyncAt).toLocaleTimeString('ar-EG')
         : '');
     }
   } catch (e) {
-    if (e && e.code === 'DRIVE_OFFLINE') setStatus('waiting', 'مفيش نت دلوقتي');
+    if (e && e.code === 'DRIVE_OFFLINE') setStatus('waiting', 'الاتصال بـ Drive فشل — التعديلات محفوظة على الجهاز وهتتزامن بعدين');
     else if (e && e.code === 'WRONG_PASSWORD') {
       setStatus('error', 'خزنة Drive مش بتتفتح بكلمة سر البرنامج الحالية — البيانات المحلية زي ما هي');
     } else setStatus('error', (e && e.message) || String(e));
@@ -304,7 +306,6 @@ function render() {
   if (status === 'waiting' && token) {
     const d = dirtyCount();
     label = d ? `في انتظار المزامنة (${d} تعديل)` : 'متزامن ✔';
-    if (!d && navigator.onLine) label = 'متزامن ✔';
   }
   if (status === 'signed-out') {
     const d = dirtyCount();
@@ -322,7 +323,7 @@ function render() {
 /* Offline queue hookup: edits stamp + count as waiting; reconnecting
  * with a live token syncs automatically, otherwise Ahmed taps sync. */
 window.__syncStamp = (m) => { try { if (stampMem) stampMem(m); } catch (e) {} };
-window.addEventListener('offline', () => setStatus('waiting', 'مفيش نت دلوقتي'));
+window.addEventListener('offline', () => setStatus('waiting')); // hint only; manual sync still attempts
 window.addEventListener('online', () => {
   if (token && unlocked()) syncNow();
   else setStatus(token ? 'waiting' : 'signed-out');

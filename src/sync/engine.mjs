@@ -10,7 +10,7 @@
 //     that changes the vault, rotated to the last ~10
 //   - revision/etag changed between download and upload ⇒ restart merge
 //   - offline edits queue in the dirty queue; state machine drives the
-//     UI label متزامن / جارٍ المزامنة / في انتظار النت / تعارض
+//     UI label متزامن / جارٍ المزامنة / في انتظار المزامنة / تعارض
 //
 // The password is held in memory only (already entered for local
 // unlock); the master key recovered from the remote envelope is reused
@@ -247,15 +247,11 @@ export class SyncEngine {
    *   message?: string}>}
    */
   async sync() {
-    if (!this.online) {
-      this.stateMachine.set(
-        this.conflicts.length ? SYNC_STATES.CONFLICT : SYNC_STATES.WAITING,
-      );
-      return {
-        status: 'offline', uploaded: false, backupName: null,
-        conflicts: this.conflicts, restarts: 0,
-      };
-    }
+    // this.online (navigator.onLine) is a hint only and must never
+    // block an attempt: it false-negatives on some browsers/networks
+    // (Edge, 2026-12-22 — Ahmed connected but told «مفيش نت»). Always
+    // try the adapter; only a real network failure (DRIVE_OFFLINE
+    // from the adapter's fetch) reports offline, below.
 
     this.stateMachine.set(SYNC_STATES.SYNCING);
     let restarts = 0;
@@ -347,6 +343,17 @@ export class SyncEngine {
         };
       }
     } catch (e) {
+      if (e && e.code === 'DRIVE_OFFLINE') {
+        // Real network failure: local vault + dirty queue untouched,
+        // edits stay queued safely for the next attempt.
+        this.stateMachine.set(
+          this.conflicts.length ? SYNC_STATES.CONFLICT : SYNC_STATES.WAITING,
+        );
+        return {
+          status: 'offline', uploaded: false, backupName: null,
+          conflicts: this.conflicts, restarts,
+        };
+      }
       if (e && e.code === 'REVISION_CONFLICT') {
         this.stateMachine.set(SYNC_STATES.WAITING);
         return {

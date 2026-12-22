@@ -1,5 +1,5 @@
 // Sync state machine + offline dirty queue.
-// UI labels (SYNC_DESIGN): متزامن / جارٍ المزامنة / في انتظار النت / تعارض
+// UI labels: متزامن / جارٍ المزامنة / في انتظار المزامنة / تعارض
 // plus two extra states the design also needs: schema pause
 // («حدّث التطبيق الأول») and a generic error.
 
@@ -15,7 +15,7 @@ export const SYNC_STATES = Object.freeze({
 export const SYNC_STATE_LABELS_AR = Object.freeze({
   synced: 'متزامن',
   syncing: 'جارٍ المزامنة',
-  waiting: 'في انتظار النت',
+  waiting: 'في انتظار المزامنة',
   conflict: 'تعارض',
   paused: 'حدّث التطبيق الأول',
   error: 'حصلت مشكلة في المزامنة',

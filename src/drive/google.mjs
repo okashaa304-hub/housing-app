@@ -39,8 +39,11 @@ export class GoogleDriveAdapter {
 
   async #request(url, options = {}, retry = true) {
     let res;
+    // Token errors are auth errors, not offline — keep them out of
+    // the fetch try/catch so only a real network failure maps to
+    // DriveOfflineError.
+    const token = await this.getAccessToken(false);
     try {
-      const token = await this.getAccessToken(false);
       res = await this.fetchImpl(url, {
         ...options,
         headers: { ...(options.headers || {}), Authorization: `Bearer ${token}` },

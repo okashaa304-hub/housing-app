@@ -41,7 +41,7 @@ export class RevisionConflictError extends Error {
 }
 
 export class DriveOfflineError extends Error {
-  constructor(message = 'مفيش نت') {
+  constructor(message = 'الاتصال بـ Drive فشل') {
     super(message);
     this.name = 'DriveOfflineError';
     this.code = 'DRIVE_OFFLINE';

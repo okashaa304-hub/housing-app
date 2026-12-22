@@ -5,7 +5,7 @@
  */
 'use strict';
 
-var CACHE_VERSION = 'housing-shell-v2';
+var CACHE_VERSION = 'housing-shell-v3';
 var SHELL = [
   './',
   './index.html',
