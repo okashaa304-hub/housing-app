@@ -655,3 +655,16 @@ html.phone #loginScreen #cpLink{font-size:9px !important;margin-top:3px !importa
     '#printArea tbody tr:last-child td{border-bottom:2px solid #0b1a52}'+
     '
 @page{size:A4 portrait;margin:1.2cm}body{direction:rtl;font-family:Tahoma,Arial,sans-serif}table{border-collapse:collapse;width:100%;direction:rtl}th,td{border:1px solid #444;padding:4px 6px;text-align:center;font-size:11pt}th{background:#0b1a52;color:#fff}td.pn{text-align:right;padding-right:10px;font-weight:bold}.tot td{font-weight:bold;background:#fff3c4}
+/* تباين كلمة السر — طلب أحمد 2026-12-22: النص كان باهت لأن المربعات
+   زجاجية شفافة فوق خلفية غامقة. دلوقتي خلفية بيضاء صلبة ونص أسود واضح. */
+#pwBoxes .pb{background:#fff !important;color:#000 !important;opacity:1 !important;
+  border:2px solid #0b1a52 !important;font:900 30px "Segoe UI",Tahoma,Arial,sans-serif !important;
+  box-shadow:0 3px 8px rgba(0,0,0,.45) !important;text-shadow:none !important}
+#pwBoxes .pb.f{background:#fff !important;color:#000 !important}
+#pwBoxes .pb.a{border-color:#b8860b !important;box-shadow:0 0 0 3px rgba(255,213,74,.85) !important}
+#pwBoxes .pb.a:empty::after{background:#000 !important;width:3px !important}
+html.phone #pwBoxes .pb{font-size:18px !important}
+#loginScreen .login-panel input#lUser,
+#loginScreen .login-panel #cpBox input{background:#fff !important;color:#111 !important;
+  -webkit-text-fill-color:#111 !important;opacity:1 !important;font-weight:800 !important}
+#loginScreen .login-panel input::placeholder{color:#666 !important;opacity:1 !important}
