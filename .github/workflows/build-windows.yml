@@ -1,0 +1,79 @@
+# GitHub Actions workflow — builds the Windows NSIS installer (.exe).
+# Repo layout: site pages at root, PWA shell in app/, shared code in src/,
+# Electron wrapper in windows/. Run manually from the Actions tab
+# (workflow_dispatch) or by pushing a v* tag.
+#
+# PRIVACY: this public repo contains CODE + public pages ONLY — never
+# client data, never the encrypted payload, never backups, keystores,
+# passwords or tokens. The guard step below fails the build if such a
+# file ever sneaks in.
+#
+# The produced .exe is UNSIGNED (no code-signing certificate), so Windows
+# SmartScreen will warn on first run. That is expected.
+
+name: Build Windows installer
+
+on:
+  workflow_dispatch: {}          # manual "Run workflow" button in GitHub
+  push:
+    tags: ['v*']                 # e.g. pushing tag v0.2.0 builds a release exe
+    paths:
+      - 'windows/**'
+      - 'src/**'
+      - '.github/workflows/build-windows.yml'
+
+permissions:
+  contents: read                 # least privilege; artifact upload needs no write
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout (code only)
+        uses: actions/checkout@v4
+
+      - name: Guard — refuse to build if client-data files snuck in
+        shell: pwsh
+        run: |
+          $bad = Get-ChildItem -Recurse -File -Include 'frozen-final*','housing-customers*','*.keystore','*password*','*.apk','client_secret*' -ErrorAction SilentlyContinue
+          if ($bad) {
+            $bad | ForEach-Object { Write-Host "FORBIDDEN FILE IN REPO: $($_.FullName)" }
+            throw "Client-data file found in repo. Remove it; this repo is code only."
+          }
+          Write-Host "OK: no frozen/payload files in repo."
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          # After the first local `npm install`, commit package-lock.json and
+          # uncomment the next two lines for faster cached installs:
+          # cache: npm
+          # cache-dependency-path: windows/package-lock.json
+
+      - name: Install dependencies
+        working-directory: windows
+        run: npm install --no-audit --no-fund
+
+      - name: Syntax-check main/preload/scripts
+        working-directory: windows
+        run: npm run check
+
+      - name: Build NSIS installer (x64)
+        working-directory: windows
+        run: npm run dist
+        env:
+          # No signing certificate yet — build unsigned on purpose.
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HousingApp-Windows-Setup
+          path: windows/dist/*.exe
+          if-no-files-found: error
+          retention-days: 30
