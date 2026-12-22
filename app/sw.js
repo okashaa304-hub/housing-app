@@ -5,13 +5,24 @@
  */
 'use strict';
 
-var CACHE_VERSION = 'housing-shell-v1';
+var CACHE_VERSION = 'housing-shell-v2';
 var SHELL = [
   './',
   './index.html',
   './manifest.webmanifest',
   './ui/styles.css',
   './ui/app.js',
+  './ui/sync-ui.js',
+  './sync/engine.mjs',
+  './sync/merge.mjs',
+  './sync/records.mjs',
+  './sync/crypto.mjs',
+  './sync/state.mjs',
+  './sync/backup.mjs',
+  './sync/migrate.mjs',
+  './drive/google.mjs',
+  './drive/config.mjs',
+  './drive/adapter.mjs',
   './storage/storage.js',
   './storage/importer.js',
   './icons/icon-192.png',

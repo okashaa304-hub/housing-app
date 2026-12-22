@@ -69,6 +69,8 @@ function flushPersist(){
   if(!VUNLOCKED)return Promise.resolve();
   persistChain=persistChain.then(async()=>{
     try{
+      /* مزامنة Drive: ختم السجلات (uuid/version/tombstone) قبل التشفير */
+      try{if(window.__syncStamp)window.__syncStamp(MEM);}catch(e){}
       const env=await encryptEnvelope({ls:MEM},VPASS,MK,{});
       NSLS.setItem('vault_v2',JSON.stringify(env));
     }catch(e){
@@ -1126,7 +1128,26 @@ window.__vault={
   snapshotData:snapshotData,
   encryptEnvelope:(plain,extra)=>encryptEnvelope(plain,VPASS,MK,extra),
   decryptEnvelope:decryptEnvelope,
-  flush:flushPersist
+  flush:flushPersist,
+  /* جسر المزامنة (ui/sync-ui.js): كلمة السر والمفتاح الرئيسي ما بيطلعوش
+     بره الدالة دي — المحرك بيتبني هنا من جوه. */
+  mem:()=>MEM,
+  applySyncLists:(db,trash)=>{
+    MEM[DB_KEY]=db; MEM[TRASH_KEY]=trash;
+    normalizeCities(); schedulePersist(); PORT.dirty();
+    try{if(!$('dataScreen').classList.contains('hidden'))renderTable();}catch(e){}
+    try{if(currentId!==null&&!db.some(r=>r.id===currentId))resetForm();}catch(e){}
+  },
+  createSyncEngine:async(drive,opts)=>{
+    const {SyncEngine}=await import(new URL('sync/engine.mjs',document.baseURI).href);
+    let rec=null;
+    try{const v=JSON.parse(NSLS.getItem('vault_v2')||'null');if(v&&v.rec)rec=v.rec;}catch(e){}
+    if(!rec){try{rec=JSON.parse(NSLS.getItem('rec_wrap_v1')||'null');}catch(e){}}
+    return new SyncEngine(Object.assign({},opts,{
+      drive:drive,password:VPASS,masterKeyRaw:MK,
+      envelopeExtra:rec?{rec:rec}:undefined
+    }));
+  }
 };
 /* استيراد من ملف البرنامج القديم / نسخة احتياطية (storage/importer.js):
    plain={ls,files} بعد فك التشفير بكلمة سر كتبها المستخدم، والمفتاح

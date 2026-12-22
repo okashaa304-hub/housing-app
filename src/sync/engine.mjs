@@ -45,6 +45,7 @@ export class SyncEngine {
   #drive;
   #password;
   #masterKeyRaw = null;
+  #envelopeExtra = undefined;
   #now;
   #cryptoIterations;
   #supportedSchemaVersion;
@@ -62,6 +63,8 @@ export class SyncEngine {
     online = true,
     now,
     cryptoIterations, // tests only; default = frozen app's 210000
+    masterKeyRaw = null,
+    envelopeExtra = undefined,
     supportedSchemaVersion = SUPPORTED_SCHEMA_VERSION,
     backupKeep = BACKUP_KEEP,
     maxRestarts = 3,
@@ -83,6 +86,10 @@ export class SyncEngine {
     this.stateMachine = new SyncStateMachine(
       this.dirty.isEmpty ? SYNC_STATES.SYNCED : SYNC_STATES.WAITING,
     );
+    // Reuse the local master key on first create so the secret-phrase
+    // recovery wrap (envelopeExtra.rec) keeps wrapping the same key.
+    this.#masterKeyRaw = masterKeyRaw || null;
+    this.#envelopeExtra = envelopeExtra;
     this.#now = now || (() => new Date());
     this.#cryptoIterations = cryptoIterations;
     this.#supportedSchemaVersion = supportedSchemaVersion;
@@ -262,7 +269,7 @@ export class SyncEngine {
         // existing vault is never replaced by an empty local one
         // because that case takes the download/merge path below).
         if (!remoteFile) {
-          const content = await this.#encrypt(this.vault);
+          const content = await this.#encrypt(this.vault, this.#envelopeExtra);
           try {
             await this.#drive.upload(VAULT_FILE_NAME, content, { expectedRevision: null });
           } catch (e) {
@@ -314,7 +321,7 @@ export class SyncEngine {
           // Backup the previous remote ciphertext before changing it.
           backupName = await this.#writeBackup(remoteFile.content);
           // Carry the secret-phrase recovery wrap over untouched.
-          const extra = envelope.rec !== undefined ? { rec: envelope.rec } : undefined;
+          const extra = envelope.rec !== undefined ? { rec: envelope.rec } : this.#envelopeExtra;
           const content = await this.#encrypt(result.merged, extra);
           try {
             await this.#drive.upload(VAULT_FILE_NAME, content, {
