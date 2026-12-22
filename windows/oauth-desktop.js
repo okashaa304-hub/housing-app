@@ -312,7 +312,7 @@ class DesktopDriveAuth {
     }
   }
 
-  async #refresh() {
+  async #refresh(silent = false) {
     const params = {
       grant_type: 'refresh_token',
       refresh_token: this.creds.refreshToken,
@@ -323,18 +323,29 @@ class DesktopDriveAuth {
       return this.#adopt(await tokenRequest(params, this.fetchImpl), null);
     } catch (e) {
       if (e.code !== 'secret-required' || this.creds.clientSecret) throw e;
+      // Silent (auto-sync) refresh must never open the file picker.
+      if (silent) {
+        throw new DesktopAuthError('signed-out',
+          'جلسة Drive محتاجة تسجيل دخول يدوي مرة واحدة — دوس تسجيل دخول Drive');
+      }
       const secret = await this.#askSecret();
       params.client_secret = secret;
       return this.#adopt(await tokenRequest(params, this.fetchImpl), secret);
     }
   }
 
-  /** Access token for the renderer; refreshes silently when needed. */
-  async getAccessToken(forceRefresh = false) {
+  /** Access token for the renderer; refreshes silently when needed.
+   * opts.silent (auto-sync): stored session only — never opens the
+   * system browser or the client-secret picker; reports signed-out. */
+  async getAccessToken(forceRefresh = false, opts = {}) {
     if (!forceRefresh && this.access && Date.now() < this.access.expiresAt - 60_000) {
       return { accessToken: this.access.accessToken, expiresAt: this.access.expiresAt };
     }
-    if (this.creds && this.creds.refreshToken) return this.#refresh();
+    if (this.creds && this.creds.refreshToken) return this.#refresh(!!opts.silent);
+    if (opts.silent) {
+      throw new DesktopAuthError('signed-out',
+        'جلسة Drive مش موجودة — دوس تسجيل دخول Drive مرة واحدة');
+    }
     return this.signIn();
   }
 

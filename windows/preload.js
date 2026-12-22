@@ -17,7 +17,8 @@ contextBridge.exposeInMainWorld('housingApp', {
   // only a short-lived access token crosses this bridge. Refresh token /
   // client secret stay encrypted in the main process (safeStorage).
   driveSignIn: () => ipcRenderer.invoke('housing:drive-sign-in'),
-  driveAccessToken: (force) => ipcRenderer.invoke('housing:drive-access-token', !!force),
+  driveAccessToken: (force, silent) => ipcRenderer.invoke(
+    'housing:drive-access-token', { force: !!force, silent: !!silent }),
   driveStatus: () => ipcRenderer.invoke('housing:drive-status'),
   driveSignOut: () => ipcRenderer.invoke('housing:drive-sign-out'),
   // Update banner («فيه تحديث جديد»): main sends this only when a newer

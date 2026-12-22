@@ -47,7 +47,12 @@ import javax.crypto.spec.GCMParameterSpec;
  * clients; Ahmed must enable "Custom URI scheme" in Advanced Settings
  * of the housing-android OAuth client, else Google returns 400
  * invalid_request before consent. PKCE protects the code exchange.
- * Refresh token encrypted with AndroidKeyStore; UI gets access token only.
+ * Refresh/access tokens and the pending PKCE verifier/state are encrypted
+ * with AndroidKeyStore and persisted, so the browser return still works
+ * if Android recreates this activity (singleTask + onNewIntent) while
+ * Ahmed is in the account chooser. Auth failures are stored and surfaced
+ * via driveStatus instead of being silently dropped (sign-in loop fix
+ * 2026-12-23). UI gets access token only.
  * Scope drive.file ONLY. No client secret (Android clients have none).
  */
 public class MainActivity extends Activity {
@@ -65,6 +70,7 @@ public class MainActivity extends Activity {
     private int pendingCb = -1;
     private String accessToken;
     private long accessExpiresAt;
+    private boolean signInInFlight;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -115,6 +121,7 @@ public class MainActivity extends Activity {
             }
         });
         setContentView(webView);
+        restoreAccessToken();
         if (savedInstanceState == null) webView.loadUrl("https://localhost/index.html");
         handleOAuthIntent(getIntent());
     }
@@ -159,22 +166,37 @@ public class MainActivity extends Activity {
         if (intent == null || intent.getData() == null) return;
         Uri u = intent.getData();
         if (!REDIRECT.startsWith(u.getScheme() + ":")) return; // reversed-client-id scheme
+        // Consume the intent so a recreation cannot replay the same code
+        // (authorization codes are single-use; replay = invalid_grant).
+        setIntent(new Intent());
         String code = u.getQueryParameter("code");
         String state = u.getQueryParameter("state");
         String error = u.getQueryParameter("error");
         int cb = pendingCb; pendingCb = -1;
+        signInInFlight = false;
         if (error != null || code == null) {
-            reply(cb, false, "access_denied".equals(error)
+            clearPending();
+            authError(cb, "access_denied".equals(error)
                 ? "رفضت صلاحية Drive — دوس تسجيل دخول Drive ووافق على الصلاحية عشان المزامنة تشتغل"
                 : "تعذّر تسجيل دخول Drive (" + error + ") — ابعت صورة الشاشة دي لسند");
             return;
         }
-        if (pendingState == null || !pendingState.equals(state)) {
-            reply(cb, false, "تعذّر تسجيل دخول Drive (state) — حاول تاني");
+        // Dedupe: same code delivered twice (recreation) must not re-exchange.
+        String codeHash = sha256Hex(code);
+        if (codeHash.equals(prefs().getString("last_code_hash", ""))) {
+            if (hasSession()) replyToken(cb);
             return;
         }
-        String verifier = pendingVerifier;
-        pendingVerifier = null; pendingState = null;
+        // Pending verifier/state survive activity recreation via prefs.
+        String expectedState = pendingState != null ? pendingState : storedSecret("pending_state_enc");
+        String verifier = pendingVerifier != null ? pendingVerifier : storedSecret("pending_verifier_enc");
+        if (expectedState == null || !expectedState.equals(state) || verifier == null) {
+            clearPending();
+            authError(cb, "تعذّر تسجيل دخول Drive (رجوع غير متوقع من المتصفح) — دوس تسجيل دخول Drive وحاول تاني، ولو اتكررت ابعت صورة الشاشة دي لسند");
+            return;
+        }
+        prefs().edit().putString("last_code_hash", codeHash).apply();
+        clearPending();
         new Thread(() -> {
             try {
                 JSONObject tok = tokenRequest("grant_type=authorization_code"
@@ -183,14 +205,23 @@ public class MainActivity extends Activity {
                     + "&redirect_uri=" + enc(REDIRECT)
                     + "&code_verifier=" + enc(verifier));
                 saveTokens(tok);
+                prefs().edit().remove("last_error").apply();
                 replyToken(cb);
+                notifyAuthEvent(true, null);
             } catch (Exception e) {
-                reply(cb, false, "الاتصال بـ Google فشل — اتأكد من النت وحاول تاني [" + e.getMessage() + "]");
+                authError(cb, "تسجيل دخول Drive فشل عند تأكيد Google — ابعت صورة الشاشة دي لسند [" + e.getMessage() + "]");
             }
         }).start();
     }
 
     private void startSignIn(int cb) {
+        // Already waiting on the browser: just retarget the reply to the
+        // newest JS promise instead of opening the chooser again (loop).
+        long startedAt = prefs().getLong("pending_started_at", 0);
+        if (signInInFlight && System.currentTimeMillis() - startedAt < 3 * 60 * 1000) {
+            pendingCb = cb;
+            return;
+        }
         try {
             SecureRandom rnd = new SecureRandom();
             byte[] vb = new byte[32]; rnd.nextBytes(vb);
@@ -200,6 +231,13 @@ public class MainActivity extends Activity {
             String challenge = b64url(MessageDigest.getInstance("SHA-256")
                 .digest(pendingVerifier.getBytes(StandardCharsets.US_ASCII)));
             pendingCb = cb;
+            signInInFlight = true;
+            prefs().edit()
+                .putString("pending_verifier_enc", encrypt(pendingVerifier))
+                .putString("pending_state_enc", encrypt(pendingState))
+                .putLong("pending_started_at", System.currentTimeMillis())
+                .remove("last_error")
+                .apply();
             String url = "https://accounts.google.com/o/oauth2/v2/auth"
                 + "?client_id=" + enc(CLIENT_ID)
                 + "&redirect_uri=" + enc(REDIRECT)
@@ -211,7 +249,9 @@ public class MainActivity extends Activity {
                 + "&access_type=offline&prompt=consent";
             startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
         } catch (Exception e) {
-            reply(cb, false, "تعذّر فتح تسجيل دخول Google — حاول تاني");
+            signInInFlight = false;
+            clearPending();
+            authError(cb, "تعذّر فتح تسجيل دخول Google — حاول تاني");
         }
     }
 
@@ -242,21 +282,96 @@ public class MainActivity extends Activity {
         accessExpiresAt = System.currentTimeMillis()
             + Math.max(60, tok.optLong("expires_in", 3600) - 60) * 1000;
         String refresh = tok.optString("refresh_token", "");
-        if (!refresh.isEmpty()) {
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                .putString("refresh_enc", encrypt(refresh)).apply();
-        }
+        SharedPreferences.Editor ed = prefs().edit()
+            .putString("access_enc", encrypt(accessToken))
+            .putLong("access_expires_at", accessExpiresAt);
+        if (!refresh.isEmpty()) ed.putString("refresh_enc", encrypt(refresh));
+        ed.apply();
     }
 
-    private String storedRefresh() {
+    private SharedPreferences prefs() {
+        return getSharedPreferences(PREFS, MODE_PRIVATE);
+    }
+
+    private String storedSecret(String key) {
         try {
-            String enc = getSharedPreferences(PREFS, MODE_PRIVATE)
-                .getString("refresh_enc", null);
+            String enc = prefs().getString(key, null);
             return enc == null ? null : decrypt(enc);
         } catch (Exception e) { return null; }
     }
 
+    private void clearPending() {
+        pendingVerifier = null; pendingState = null;
+        prefs().edit().remove("pending_verifier_enc")
+            .remove("pending_state_enc").remove("pending_started_at").apply();
+    }
+
+    private void restoreAccessToken() {
+        try {
+            long exp = prefs().getLong("access_expires_at", 0);
+            String at = storedSecret("access_enc");
+            if (at != null && System.currentTimeMillis() < exp) {
+                accessToken = at; accessExpiresAt = exp;
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private boolean hasSession() {
+        return storedRefresh() != null
+            || (accessToken != null && System.currentTimeMillis() < accessExpiresAt);
+    }
+
+    /* Store the failure so the UI can show it even if the JS promise that
+     * started sign-in is gone (activity/page recreation) — never loop. */
+    private void authError(int cb, String message) {
+        prefs().edit().putString("last_error", message).apply();
+        reply(cb, false, message);
+        notifyAuthEvent(false, message);
+    }
+
+    private void notifyAuthEvent(boolean ok, String message) {
+        try {
+            JSONObject j = new JSONObject();
+            j.put("ok", ok);
+            if (message != null) j.put("message", message);
+            String js = "window.__androidDriveAuth && window.__androidDriveAuth("
+                + JSONObject.quote(j.toString()) + ")";
+            runOnUiThread(() -> webView.evaluateJavascript(js, null));
+        } catch (Exception ignored) {}
+    }
+
+    private static String sha256Hex(String v) {
+        try {
+            byte[] d = MessageDigest.getInstance("SHA-256")
+                .digest(v.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : d) sb.append(String.format("%02x", b));
+            return sb.toString();
+        } catch (Exception e) { return ""; }
+    }
+
+    private String storedRefresh() {
+        return storedSecret("refresh_enc");
+    }
+
+    /* silent=true (auto-sync): stored session only — never opens the
+     * Google chooser; reports signed-out so the UI stops auto-sync
+     * until Ahmed signs in manually once. No last_error/notify. */
+    private void silentSignedOut(int cb) {
+        try {
+            JSONObject j = new JSONObject();
+            j.put("ok", false);
+            j.put("code", "signed-out");
+            j.put("message", "جلسة Drive مش موجودة — دوس تسجيل دخول Drive مرة واحدة");
+            replyJson(cb, j);
+        } catch (Exception ignored) {}
+    }
+
     private void refreshAccess(int cb, boolean force) {
+        refreshAccess(cb, force, false);
+    }
+
+    private void refreshAccess(int cb, boolean force, boolean silent) {
         new Thread(() -> {
             try {
                 if (!force && accessToken != null
@@ -264,7 +379,11 @@ public class MainActivity extends Activity {
                     replyToken(cb); return;
                 }
                 String refresh = storedRefresh();
-                if (refresh == null) { runOnUiThread(() -> startSignIn(cb)); return; }
+                if (refresh == null) {
+                    if (silent) silentSignedOut(cb);
+                    else runOnUiThread(() -> startSignIn(cb));
+                    return;
+                }
                 JSONObject tok = tokenRequest("grant_type=refresh_token"
                     + "&refresh_token=" + enc(refresh)
                     + "&client_id=" + enc(CLIENT_ID));
@@ -273,10 +392,12 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 String m = String.valueOf(e.getMessage());
                 if (m.contains("invalid_grant")) {
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().clear().apply();
-                    runOnUiThread(() -> startSignIn(cb));
+                    prefs().edit().clear().apply();
+                    accessToken = null; accessExpiresAt = 0;
+                    if (silent) silentSignedOut(cb);
+                    else runOnUiThread(() -> startSignIn(cb));
                 } else {
-                    reply(cb, false, "الاتصال بـ Drive فشل — التعديلات محفوظة على الجهاز [" + m + "]");
+                    authError(cb, "الاتصال بـ Drive فشل — التعديلات محفوظة على الجهاز [" + m + "]");
                 }
             }
         }).start();
@@ -356,18 +477,23 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void driveSignIn(int cb, String arg) {
             runOnUiThread(() -> {
-                if (storedRefresh() != null) refreshAccess(cb, false);
+                if (accessToken != null
+                        && System.currentTimeMillis() < accessExpiresAt) replyToken(cb);
+                else if (storedRefresh() != null) refreshAccess(cb, false);
                 else startSignIn(cb);
             });
         }
         @JavascriptInterface
         public void driveAccessToken(int cb, String arg) {
-            refreshAccess(cb, "1".equals(arg));
+            boolean silent = arg != null && arg.contains("silent");
+            boolean force = "1".equals(arg) || (arg != null && arg.startsWith("force"));
+            refreshAccess(cb, force, silent);
         }
         @JavascriptInterface
         public void driveSignOut(int cb, String arg) {
             accessToken = null; accessExpiresAt = 0;
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().clear().apply();
+            signInInFlight = false; pendingCb = -1;
+            prefs().edit().clear().apply();
             reply(cb, true, null);
         }
         @JavascriptInterface
@@ -375,7 +501,10 @@ public class MainActivity extends Activity {
             try {
                 JSONObject j = new JSONObject();
                 j.put("ok", true);
-                j.put("signedIn", storedRefresh() != null);
+                j.put("signedIn", hasSession());
+                j.put("expiresAt", accessExpiresAt);
+                String lastError = prefs().getString("last_error", null);
+                if (lastError != null) j.put("lastError", lastError);
                 replyJson(cb, j);
             } catch (Exception ignored) {}
         }

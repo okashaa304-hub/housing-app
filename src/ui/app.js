@@ -1143,10 +1143,18 @@ window.__vault={
     let rec=null;
     try{const v=JSON.parse(NSLS.getItem('vault_v2')||'null');if(v&&v.rec)rec=v.rec;}catch(e){}
     if(!rec){try{rec=JSON.parse(NSLS.getItem('rec_wrap_v1')||'null');}catch(e){}}
-    return new SyncEngine(Object.assign({},opts,{
-      drive:drive,password:VPASS,masterKeyRaw:MK,
+    const cleanOpts=Object.assign({},opts);const override=cleanOpts.passwordOverride;delete cleanOpts.passwordOverride;
+    return new SyncEngine(Object.assign({},cleanOpts,{
+      drive:drive,password:override||VPASS,masterKeyRaw:MK,
       envelopeExtra:rec?{rec:rec}:undefined
     }));
+  },
+  /* بعد ما كلمة سر خزنة Drive تتأكد بنجاح فك التشفير والمزامنة،
+     وحّد كلمة سر الجهاز عليها عشان المزامنة الجاية تشتغل على طول.
+     البيانات المحلية والمفتاح الرئيسي المحلي ما بيتغيروش. */
+  adoptDrivePassword:async(pass)=>{
+    if(!pass||pass===VPASS)return false;
+    VPASS=pass;await flushPersist();PORT.dirty();return true;
   }
 };
 /* استيراد من ملف البرنامج القديم / نسخة احتياطية (storage/importer.js):

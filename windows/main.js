@@ -214,7 +214,10 @@ const driveCall = (fn) => async (_event, arg) => {
   }
 };
 ipcMain.handle('housing:drive-sign-in', driveCall((auth) => auth.signIn()));
-ipcMain.handle('housing:drive-access-token', driveCall((auth, force) => auth.getAccessToken(!!force)));
+ipcMain.handle('housing:drive-access-token', driveCall((auth, arg) => {
+  const a = (arg && typeof arg === 'object') ? arg : { force: !!arg };
+  return auth.getAccessToken(!!a.force, { silent: !!a.silent });
+}));
 ipcMain.handle('housing:drive-status', driveCall(async (auth) => auth.status()));
 ipcMain.handle('housing:drive-sign-out', driveCall(async (auth) => auth.signOut()));
 

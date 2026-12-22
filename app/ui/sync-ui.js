@@ -11,6 +11,15 @@
  * is ever asked for or stored here. Drive only ever sees ciphertext
  * (vault.enc + dated backups) via the tested sync engine.
  *
+ * Auto-sync (Ahmed 2026-12-23): after unlock, ~2.5s after any local
+ * save/edit/delete (debounced), every 2 minutes while open, on
+ * focus/visibility return and on reconnect — but ONLY with an existing
+ * Drive session and silently (native silent token fetch / live web
+ * token). Auto-sync never opens a sign-in popup/chooser/file picker;
+ * with no session the تسجيل دخول Drive button simply stays visible.
+ * Conflicts still prompt Ahmed (once per conflict set); the manual
+ * مزامنة الآن button stays.
+ *
  * Client attachments (IndexedDB files) are NOT synced yet — records
  * and follow-up data sync; files stay on each device until the file
  * sync stage. The UI says so plainly.
@@ -71,7 +80,8 @@ function androidBridge() {
   return {
     isAndroid: true,
     driveSignIn: () => call('driveSignIn'),
-    driveAccessToken: (force) => call('driveAccessToken', force ? '1' : ''),
+    driveAccessToken: (force, silent) => call('driveAccessToken',
+      silent ? (force ? 'force-silent' : 'silent') : (force ? '1' : '')),
     driveSignOut: () => call('driveSignOut'),
     driveStatus: () => call('driveStatus'),
   };
@@ -83,9 +93,26 @@ let token = null;          // {access_token, expiresAt} memory only
 let tokenClient = null;
 let gisLoading = null;
 let syncing = false;
+let signingIn = false;   // one sign-in at a time — extra taps never reopen the chooser
+let pendingDrivePassword = ''; // verified only by a successful Drive decrypt
 let lastEngine = null;
 let status = 'signed-out';    // synced|syncing|waiting|conflict|paused|error|signed-out
 let statusNote = '';
+/* Auto-sync state. autoAuthBlocked stops every automatic attempt after
+ * a silent auth failure until Ahmed signs in / syncs manually once —
+ * no popup loops, ever. */
+const AUTO_EDIT_DELAY_MS = 2500;
+const AUTO_PERIOD_MS = 120000;
+const AUTO_MIN_GAP_MS = 30000;
+let autoTimer = null;
+let autoQueued = false;
+let autoAuthBlocked = false;
+let lastAutoAttemptAt = 0;
+let lastDirtySig = null;
+let wasUnlocked = false;
+let lastConflictSig = '';
+let drivePassPromptShown = false;
+let lastSyncOutcome = '';
 
 const LABELS = {
   synced: 'متزامن ✔',
@@ -107,6 +134,28 @@ function dirtyCount() {
   const m = mem(); if (!m || !stampMem) return 0;
   stampMem(m);
   return (m[SYNC_META_KEY].dirty || []).length;
+}
+/* An existing Drive session: a live web token, or a native (Windows/
+ * Android) session reported by the bridge (placeholder token whose
+ * access token is fetched silently on demand). No session = auto-sync
+ * does nothing and the sign-in button stays — never an auto popup. */
+function hasSession() {
+  return !!(token && (token.access_token || desktopBridge));
+}
+function tokenValid() {
+  return !!(token && token.access_token && Date.now() < token.expiresAt);
+}
+function dirtySignature(m) {
+  const mt = m && m[SYNC_META_KEY];
+  if (!mt) return '';
+  const versions = {};
+  for (const e of Object.values(mt.index || {})) versions[e.uuid] = e.version;
+  for (const t of mt.tombstones || []) versions[t.id] = t.version;
+  return (mt.dirty || []).map((u) => u + ':' + (versions[u] ?? '?')).sort().join(',');
+}
+function baselineDirtySig() {
+  const m = mem();
+  if (m && stampMem) { stampMem(m); lastDirtySig = dirtySignature(m); }
 }
 
 function setStatus(next, note = '') {
@@ -168,7 +217,8 @@ function desktopResult(r) {
   }
   const e = new Error((r && r.message)
     || 'تعذّر تسجيل دخول Drive — حاول تاني، ولو اتكررت ابعت صورة الشاشة دي لسند');
-  e.diag = 'desktop ' + ((r && r.code) || 'unknown');
+  e.code = (r && r.code) || 'unknown';
+  e.diag = 'desktop ' + e.code;
   throw e;
 }
 
@@ -202,26 +252,39 @@ async function requestToken(forcePrompt) {
   });
 }
 
-async function getAccessToken(forceRefresh) {
-  if (!forceRefresh && token && token.access_token && Date.now() < token.expiresAt) {
-    return token.access_token;
-  }
+async function getAccessToken(forceRefresh, opts = {}) {
+  if (!forceRefresh && tokenValid()) return token.access_token;
   if (desktopBridge) {
-    return desktopResult(await desktopBridge.driveAccessToken(!!forceRefresh));
+    // silent=true: native side refreshes from the stored session only
+    // and reports signed-out instead of opening browser/chooser/picker.
+    return desktopResult(await desktopBridge.driveAccessToken(!!forceRefresh, !!opts.silent));
+  }
+  if (opts.silent) {
+    // Web: no silent GIS flow without a user gesture — never popup.
+    const e = new Error('جلسة Drive خلصت — دوس تسجيل دخول Drive مرة واحدة');
+    e.code = 'signed-out';
+    throw e;
   }
   return requestToken(!!forceRefresh);
 }
 
 async function signIn() {
+  if (signingIn) return; // tap again while waiting: do nothing, no loop
+  signingIn = true;
   try {
     setStatus('syncing', desktopBridge
-      ? 'هيفتح المتصفح لتسجيل دخول Google — كمّل هناك وارجع للبرنامج…'
+      ? 'جارٍ الاتصال بـ Drive — لو فتح المتصفح لتسجيل دخول Google كمّل هناك وارجع للبرنامج…'
       : 'فتح تسجيل دخول Google…');
     await requestToken(false);
-    await syncNow();
+    signingIn = false;
+    autoAuthBlocked = false;
+    await syncNow(pendingDrivePassword ? { drivePassword: pendingDrivePassword } : {});
   } catch (e) {
     token = null;
     setStatus('signed-out', e.message || String(e));
+  } finally {
+    signingIn = false;
+    render();
   }
 }
 
@@ -231,11 +294,57 @@ function signOut() {
     try { google.accounts.oauth2.revoke(token.access_token, () => {}); } catch (e) {}
   }
   token = null;
+  autoAuthBlocked = false;
+  autoQueued = false;
+  if (autoTimer) { clearTimeout(autoTimer); autoTimer = null; }
   setStatus('signed-out');
 }
 
-async function syncNow() {
-  if (syncing || !unlocked()) return;
+/* Android: native side reports a completed/failed browser sign-in even
+ * when the JS promise that started it is gone (page/activity recreated
+ * while Ahmed was in the Google chooser). Act on it instead of looping
+ * back to the account chooser. */
+let lastShownAuthError = '';
+let rechecking = false;
+async function recheckNativeSession() {
+  if (!desktopBridge || !desktopBridge.isAndroid || rechecking) return;
+  if (tokenValid() || autoAuthBlocked) return;
+  if (signingIn || syncing || !unlocked()) return;
+  rechecking = true;
+  try {
+    const r = await desktopBridge.driveStatus();
+    if (r && r.ok && r.signedIn) {
+      if (!token) token = { access_token: null, expiresAt: r.expiresAt || 0 };
+      await syncNow({ auto: true }); // silent token fetch, no chooser
+    } else if (r && r.lastError && r.lastError !== lastShownAuthError) {
+      lastShownAuthError = r.lastError;
+      setStatus('signed-out', r.lastError);
+    }
+  } catch (e) { /* status check is best-effort */ }
+  finally { rechecking = false; }
+}
+window.__androidDriveAuth = (json) => {
+  let r; try { r = JSON.parse(json); } catch (e) { return; }
+  if (signingIn) return; // the pending signIn() promise handles it
+  if (r && r.ok) recheckNativeSession();
+  else if (r && r.message) {
+    lastShownAuthError = r.message;
+    setStatus('signed-out', r.message);
+  }
+};
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) { recheckNativeSession(); triggerAutoThrottled(); }
+});
+window.addEventListener('focus', () => {
+  recheckNativeSession(); triggerAutoThrottled();
+});
+
+async function syncNow(opts = {}) {
+  const auto = !!opts.auto;
+  if (syncing) { if (auto) autoQueued = true; return; }
+  if (!unlocked()) return;
+  if (auto && autoAuthBlocked) return;
+  const drivePassword = opts.drivePassword || '';
   // Never block on navigator.onLine: it false-negatives on some
   // browsers/networks (seen live in Edge 2026-12-22). Always attempt
   // the real Drive sync; only an actual fetch failure means offline.
@@ -243,10 +352,22 @@ async function syncNow() {
   // the Google popup opens inside the user gesture (a refresh deep in
   // the adapter call stack loses the gesture and gets blocked). On
   // desktop the main process refreshes silently or opens the browser.
-  if (!token || !token.access_token || Date.now() >= token.expiresAt) { await signIn(); return; }
+  if (!tokenValid()) {
+    if (!auto) {
+      pendingDrivePassword = drivePassword;
+      await signIn();
+      return;
+    }
+    // Auto-sync with no session: do nothing, show the sign-in button.
+    // Never open a popup/chooser by itself.
+    if (!hasSession()) { render(); return; }
+  }
   syncing = true;
-  setStatus('syncing');
+  lastSyncOutcome = '';
+  if (auto) lastAutoAttemptAt = Date.now();
+  setStatus('syncing', auto ? 'مزامنة تلقائية…' : '');
   try {
+    if (!tokenValid()) await getAccessToken(false, { silent: true });
     await loadModules();
     const m = mem();
     stampMem(m);
@@ -255,7 +376,7 @@ async function syncNow() {
       clientId: desktopBridge
         ? (desktopBridge.isAndroid ? GOOGLE_OAUTH.androidClientId : GOOGLE_OAUTH.desktopClientId)
         : GOOGLE_OAUTH.webClientId,
-      getAccessToken,
+      getAccessToken: (force) => getAccessToken(force, { silent: auto }),
     });
     const engine = await window.__vault.createSyncEngine(drive, {
       deviceId: mt.deviceId,
@@ -263,6 +384,7 @@ async function syncNow() {
       baseVersions: mt.baseVersions || {},
       dirty: mt.dirty || [],
       online: navigator.onLine, // hint only — engine always attempts
+      passwordOverride: drivePassword || undefined,
     });
     lastEngine = engine;
     const result = await engine.sync();
@@ -273,33 +395,148 @@ async function syncNow() {
     });
     window.__vault.applySyncLists(m.cust_db_v1, m.cust_trash_v1);
     await window.__vault.flush();
+    if (drivePassword && ['synced', 'conflict', 'schema-pause'].includes(result.status)) {
+      // The Drive vault decrypted with this password: unify this
+      // device's program password on it so future syncs just work.
+      // Local records were merged above, never reset or discarded.
+      await window.__vault.adoptDrivePassword(drivePassword);
+      pendingDrivePassword = '';
+      const host = $('modalHost'); if (host) host.innerHTML = '';
+    }
+    lastSyncOutcome = result.status || 'synced';
+    autoAuthBlocked = false;
     if (result.status === 'schema-pause') {
       setStatus('paused', 'في نسخة أحدث على Drive — حدّث التطبيق الأول');
     } else if (result.conflicts && result.conflicts.length) {
+      lastSyncOutcome = 'conflict';
       setStatus('conflict', `${result.conflicts.length} عميل اتعدّل على الجهازين`);
-      showConflicts(result.conflicts);
+      // Prompt Ahmed once per conflict set; periodic auto-sync must
+      // not reopen the dialog he already dismissed with «أختار بعدين».
+      const sig = result.conflicts.map((c) => c.id).sort().join(',');
+      if (sig !== lastConflictSig) { lastConflictSig = sig; showConflicts(result.conflicts); }
     } else if (result.status === 'offline') {
       setStatus('waiting', 'الاتصال بـ Drive فشل — التعديلات محفوظة على الجهاز وهتتزامن بعدين'
         + (result.diag ? ` [${result.diag}]` : ''));
     } else {
+      lastConflictSig = '';
       setStatus('synced', state.lastSyncAt
         ? 'آخر مزامنة ' + new Date(state.lastSyncAt).toLocaleTimeString('ar-EG')
         : '');
     }
   } catch (e) {
-    if (e && e.code === 'DRIVE_OFFLINE') {
+    lastSyncOutcome = 'error';
+    if (auto && e && e.code === 'signed-out') {
+      // Session is gone: stop auto-sync until Ahmed signs in manually
+      // once. No popup, no retry loop.
+      autoAuthBlocked = true;
+      token = null;
+      setStatus('signed-out',
+        'جلسة Drive خلصت — دوس تسجيل دخول Drive مرة واحدة وبعدها المزامنة هتكمل لوحدها');
+    } else if (e && e.code === 'DRIVE_OFFLINE') {
       setStatus('waiting', 'الاتصال بـ Drive فشل — التعديلات محفوظة على الجهاز وهتتزامن بعدين'
         + (e.diag ? ` [${e.diag}]` : ''));
     } else if (e && e.code === 'DRIVE_API') {
       setStatus('error', `Drive رد بخطأ ${e.status}${e.reason ? ' (' + e.reason + ')' : ''} — التعديلات محفوظة على الجهاز، ابعت صورة الشاشة دي لسند`);
     } else if (e && e.code === 'WRONG_PASSWORD') {
+      lastSyncOutcome = 'wrong-password';
+      pendingDrivePassword = '';
       setStatus('error', 'خزنة Drive مش بتتفتح بكلمة سر البرنامج الحالية — البيانات المحلية زي ما هي');
+      // Auto-sync must not reopen this modal every cycle: once per
+      // unlock (manual مزامنة الآن always shows it).
+      if (!auto || !drivePassPromptShown) {
+        drivePassPromptShown = true;
+        showDrivePasswordPrompt(drivePassword
+          ? 'كلمة سر خزنة Drive اللي كتبتها مش صح — جرّب كلمة السر اللي عملتها أول مرة في المتصفح.'
+          : '');
+      }
     } else setStatus('error', (e && e.message) || String(e));
   } finally {
     syncing = false;
     render();
+    baselineDirtySig();
+    // An edit made during the sync (dirty again after a clean sync)
+    // or an auto trigger queued meanwhile runs once more, shortly.
+    // Conflict/paused/wrong-password/offline wait for Ahmed, the
+    // periodic cycle or reconnect instead of looping.
+    const again = autoQueued
+      || (lastSyncOutcome === 'synced' && dirtyCount() > 0);
+    autoQueued = false;
+    if (again && ['synced', ''].includes(lastSyncOutcome)) {
+      scheduleAutoSync(1000);
+    }
   }
 }
+
+/* ---------- auto-sync triggers (Ahmed: «يعمل مزامنة لوحده») ------- */
+function scheduleAutoSync(delay = AUTO_EDIT_DELAY_MS) {
+  if (autoAuthBlocked) return;
+  if (autoTimer) clearTimeout(autoTimer);
+  autoTimer = setTimeout(() => { autoTimer = null; autoSync(); }, delay);
+}
+async function autoSync() {
+  if (!unlocked() || signingIn || autoAuthBlocked) return;
+  if (syncing) { autoQueued = true; return; }
+  if (!hasSession()) { render(); return; } // button stays, no popup
+  await syncNow({ auto: true });
+}
+/* Focus/visibility/periodic triggers share a minimum gap so returning
+ * to the window repeatedly does not hammer Drive. */
+function triggerAutoThrottled() {
+  if (!unlocked() || document.hidden) return;
+  if (Date.now() - lastAutoAttemptAt < AUTO_MIN_GAP_MS) return;
+  scheduleAutoSync(600);
+}
+
+/* ---------- Drive vault password recovery ----------
+ * The Drive vault was encrypted with the program password used when it
+ * was first created (browser trial). If this device was set up with a
+ * different password, sync cannot decrypt it. Ask for the Drive vault
+ * password, verify it by actually decrypting, merge (never reset local
+ * data), then unify this device's password on it. */
+const normDrivePass = (v) => String(v || '')
+  .replace(/[٠-٩]/g, (d) => d.charCodeAt(0) - 1632)
+  .replace(/[۰-۹]/g, (d) => d.charCodeAt(0) - 1776)
+  .replace(/[\s\u200e\u200f]/g, '');
+
+function showDrivePasswordPrompt(errorMsg = '') {
+  const host = $('modalHost');
+  if (!host) return;
+  host.innerHTML = '<div class="modal"><div class="box" style="min-width:min(520px,95vw);text-align:start">'
+    + '<b style="font-size:19px;color:#b00020">كلمة سر خزنة Drive مختلفة</b>'
+    + '<div style="color:#345;font-size:15px;line-height:1.9;margin:8px 0">'
+    + 'خزنة Drive اتعملت بكلمة سر البرنامج اللي استخدمتها أول مرة في المتصفح، '
+    + 'وكلمة سر الجهاز ده مختلفة عنها. اكتب كلمة سر خزنة Drive عشان نفتحها ونزامن. '
+    + 'البيانات اللي على الجهاز ده هتندمج معاها ومش هتتمسح، وبعد نجاح المزامنة '
+    + 'كلمة سر الجهاز ده هتبقى هي نفس كلمة سر خزنة Drive.</div>'
+    + (errorMsg ? `<div style="color:#b00020;font-weight:700;margin:6px 0">${esc(errorMsg)}</div>` : '')
+    + '<label>كلمة سر خزنة Drive (بتاعة أول مرة في المتصفح)</label>'
+    + '<input id="driveVaultPass" type="password" autocomplete="current-password" '
+    + 'style="width:100%;height:44px;margin:6px 0;border:1px solid #b9c4dd;border-radius:8px;padding:0 10px;font-size:17px;font-family:inherit">'
+    + '<div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:10px">'
+    + '<button class="btn b-green" style="width:auto;padding:8px 22px;font-size:16px" '
+    + 'onclick="window.__syncDrivePasswordSubmit()">افتح خزنة Drive وزامن</button>'
+    + '<button class="btn b-black" style="width:auto;padding:8px 22px;font-size:16px" '
+    + 'onclick="window.__syncDrivePasswordCancel()">إلغاء</button></div>'
+    + '</div></div>';
+  const input = $('driveVaultPass');
+  if (input) {
+    input.focus();
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') window.__syncDrivePasswordSubmit();
+    });
+  }
+}
+
+window.__syncDrivePasswordSubmit = async () => {
+  const input = $('driveVaultPass');
+  const pass = normDrivePass(input && input.value);
+  if (!pass) { showDrivePasswordPrompt('اكتب كلمة سر خزنة Drive الأول.'); return; }
+  await syncNow({ drivePassword: pass });
+};
+window.__syncDrivePasswordCancel = () => {
+  pendingDrivePassword = '';
+  const host = $('modalHost'); if (host) host.innerHTML = '';
+};
 
 /* ---------- conflict resolution: Ahmed picks, never auto ---------- */
 const FIELDS_AR = [
@@ -391,7 +628,7 @@ function mount() {
     + '<button type="button" id="syncOutBtn" title="تسجيل خروج Drive">خروج</button>';
   document.body.appendChild(bar);
   $('syncSignIn').onclick = signIn;
-  $('syncNowBtn').onclick = syncNow;
+  $('syncNowBtn').onclick = () => syncNow();
   $('syncOutBtn').onclick = signOut;
   render();
 }
@@ -416,16 +653,32 @@ function render() {
   $('syncSignIn').style.display = token ? 'none' : '';
   $('syncNowBtn').style.display = token ? '' : 'none';
   $('syncOutBtn').style.display = token ? '' : 'none';
-  $('syncNowBtn').disabled = syncing;
+  $('syncNowBtn').disabled = syncing || signingIn;
+  $('syncSignIn').disabled = signingIn;
 }
 
 /* Offline queue hookup: edits stamp + count as waiting; reconnecting
  * with a live token syncs automatically, otherwise Ahmed taps sync. */
-window.__syncStamp = (m) => { try { if (stampMem) stampMem(m); } catch (e) {} };
+/* Every local persist stamps records; a changed dirty signature means
+ * a real save/edit/delete happened, so auto-sync shortly after
+ * (debounced — a burst of edits syncs once). Stamps caused by the
+ * sync itself only re-baseline, never retrigger. */
+window.__syncStamp = (m) => {
+  try {
+    if (!stampMem) return;
+    stampMem(m);
+    const sig = dirtySignature(m);
+    if (lastDirtySig === null || syncing) { lastDirtySig = sig; return; }
+    if (sig !== lastDirtySig) {
+      lastDirtySig = sig;
+      if (sig && unlocked()) scheduleAutoSync(AUTO_EDIT_DELAY_MS);
+    }
+  } catch (e) {}
+};
 window.addEventListener('offline', () => setStatus('waiting')); // hint only; manual sync still attempts
 window.addEventListener('online', () => {
-  if (token && unlocked()) syncNow();
-  else setStatus(token ? 'waiting' : 'signed-out');
+  if (hasSession() && unlocked()) scheduleAutoSync(500);
+  else setStatus(hasSession() ? 'waiting' : 'signed-out');
 });
 if (desktopBridge) {
   desktopBridge.driveStatus().then((r) => {
@@ -434,10 +687,28 @@ if (desktopBridge) {
       // on first sync (silent refresh, no browser unless it expired).
       token = { access_token: null, expiresAt: r.expiresAt || 0 };
       setStatus('waiting');
+      if (unlocked()) scheduleAutoSync(800);
+    } else if (r && r.lastError) {
+      lastShownAuthError = r.lastError;
+      setStatus('signed-out', r.lastError);
     }
   }).catch(() => {});
 }
-setInterval(render, 1500);
+setInterval(() => {
+  render();
+  const u = unlocked();
+  if (u && !wasUnlocked) {
+    // Just unlocked/logged in: sync by itself (session permitting).
+    wasUnlocked = true;
+    drivePassPromptShown = false;
+    scheduleAutoSync(800);
+  } else if (!u) wasUnlocked = false;
+}, 1500);
+/* Periodic auto-sync while the program stays open. */
+setInterval(triggerAutoThrottled, AUTO_PERIOD_MS);
+/* Pick up a native session completed while the page was recreated
+ * (e.g. right after Ahmed unlocks following the browser return). */
+setInterval(recheckNativeSession, 5000);
 if (document.body) mount();
 else document.addEventListener('DOMContentLoaded', mount);
 
