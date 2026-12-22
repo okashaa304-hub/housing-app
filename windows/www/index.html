@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'">
+<title>المهندس لخدمات الإسكان</title>
+<style>
+  body { font-family: "Segoe UI", Tahoma, Arial, sans-serif; margin: 0;
+         background: #f4f6f8; color: #1c2733; }
+  #update-banner { display: none; background: #0f766e; color: #fff;
+                   padding: 12px 20px; font-size: 18px; font-weight: 600; }
+  #update-banner button { margin-inline-start: 12px; font-size: 16px;
+                          padding: 4px 14px; cursor: pointer; }
+  main { max-width: 760px; margin: 60px auto; background: #fff;
+         border: 1px solid #d7dee5; border-radius: 10px; padding: 32px 40px; }
+  h1 { font-size: 30px; margin: 0 0 12px; }
+  p { font-size: 18px; line-height: 1.8; }
+  .dummy { color: #66788a; font-size: 15px; }
+  @media print { #update-banner { display: none !important; } }
+</style>
+</head>
+<body>
+  <!-- Update banner design («فيه تحديث جديد»): hidden until main.js sends
+       housing:update-available via the preload bridge. Design only for now. -->
+  <div id="update-banner" role="status">
+    <span id="update-text">فيه تحديث جديد</span>
+    <button id="update-btn" type="button">تحديث الآن</button>
+    <button id="update-later" type="button">لاحقًا</button>
+  </div>
+
+  <main>
+    <h1>المهندس لخدمات الإسكان</h1>
+    <p>دي نسخة تجريبية لهيكل برنامج الويندوز. الواجهة الحقيقية لسه بتتنقل
+       من النسخة الحالية، وهتحل محل الصفحة دي تلقائيًا أول ما تجهز.</p>
+    <p class="dummy">صفحة وهمية للتجربة فقط — لا تحتوي على أي بيانات عملاء.</p>
+    <p class="dummy" id="version"></p>
+  </main>
+
+<script>
+  // Dummy placeholder wiring only; the real UI replaces this whole file
+  // via scripts/copy-shell.mjs once ../src/index.html exists.
+  if (window.housingApp) {
+    window.housingApp.appVersion().then(function (v) {
+      document.getElementById('version').textContent = 'إصدار الهيكل: ' + v;
+    });
+    window.housingApp.onUpdateAvailable(function (info) {
+      document.getElementById('update-text').textContent =
+        (info && info.message) || 'فيه تحديث جديد';
+      document.getElementById('update-banner').style.display = 'block';
+    });
+  }
+  document.getElementById('update-later').addEventListener('click', function () {
+    document.getElementById('update-banner').style.display = 'none';
+  });
+  document.getElementById('update-btn').addEventListener('click', function () {
+    // Stub: real download/install flow decided with Ahmed (see README).
+    alert('التحديث التلقائي لسه مش مفعّل في النسخة التجريبية.');
+  });
+</script>
+</body>
+</html>
