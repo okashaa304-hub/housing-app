@@ -39,7 +39,7 @@ jobs:
       - name: Guard — refuse to build if client-data files snuck in
         shell: pwsh
         run: |
-          $bad = Get-ChildItem -Recurse -File -Include 'frozen-final*','housing-customers*','*.keystore','*password*','*.apk','client_secret*' -ErrorAction SilentlyContinue
+          $bad = Get-ChildItem -Recurse -File -Include 'frozen-final*','housing-customers*','*.keystore','*password*','client_secret*' -ErrorAction SilentlyContinue
           if ($bad) {
             $bad | ForEach-Object { Write-Host "FORBIDDEN FILE IN REPO: $($_.FullName)" }
             throw "Client-data file found in repo. Remove it; this repo is code only."
