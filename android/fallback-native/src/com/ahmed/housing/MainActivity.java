@@ -1,11 +1,17 @@
 package com.ahmed.housing;
 
 import android.app.Activity;
+import android.content.Context;
+import android.hardware.biometrics.BiometricManager;
+import android.hardware.biometrics.BiometricPrompt;
+import android.os.Build;
+import android.os.CancellationSignal;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Bundle;
 import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import android.webkit.JavascriptInterface;
@@ -82,6 +88,7 @@ public class MainActivity extends Activity {
         s.setDatabaseEnabled(true);
         s.setMediaPlaybackRequiresUserGesture(false);
         webView.addJavascriptInterface(new DriveBridge(), "AndroidDrive");
+        webView.addJavascriptInterface(new BioBridge(), "AndroidBio");
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb,
@@ -137,6 +144,41 @@ public class MainActivity extends Activity {
         return "application/octet-stream";
     }
 
+    private boolean resumed;
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        resumed = true;
+        // Stuck sign-in fix (Ahmed 2026-12-23 00:47 EET «زي ماهي»):
+        // back in the app while a browser sign-in is still pending and
+        // no redirect arrived (onNewIntent clears signInInFlight first
+        // when it does) means Ahmed returned without completing, or the
+        // redirect was lost. Resolve the waiting JS promise NOW with a
+        // clear Arabic message instead of leaving «جارٍ المزامنة…» and a
+        // disabled button until the 5-minute JS timeout. Pending PKCE
+        // verifier/state are KEPT, so a late redirect still exchanges
+        // and notifyAuthEvent recovers the session automatically.
+        if (signInInFlight) {
+            new android.os.Handler(android.os.Looper.getMainLooper())
+                .postDelayed(() -> {
+                    long age = System.currentTimeMillis()
+                        - prefs().getLong("pending_started_at", 0);
+                    if (resumed && signInInFlight && age > 10000) {
+                        signInInFlight = false;
+                        int cb = pendingCb; pendingCb = -1;
+                        authError(cb, "رجعت للبرنامج من غير ما يكمّل تسجيل دخول Google — دوس تسجيل دخول Drive وكمّل اختيار الحساب والموافقة في المتصفح [تشخيص الرجوع: " + lastReturnDiag() + "]");
+                    }
+                }, 2000);
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        resumed = false;
+        super.onPause();
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
@@ -162,9 +204,18 @@ public class MainActivity extends Activity {
 
     /* ---------------- OAuth ---------------- */
 
+    /* Diagnostic (app8): last VIEW return delivered to this activity —
+     * scheme/host/path only, NEVER query (code/state). Shown in the
+     * failure message + driveStatus so one screenshot is decisive. */
+    private String lastReturnDiag() {
+        return prefs().getString("last_return", "لا رجوع وصل للبرنامج");
+    }
+
     private void handleOAuthIntent(Intent intent) {
         if (intent == null || intent.getData() == null) return;
         Uri u = intent.getData();
+        prefs().edit().putString("last_return",
+            u.getScheme() + " host=" + u.getHost() + " path=" + u.getPath()).apply();
         if (!REDIRECT.startsWith(u.getScheme() + ":")) return; // reversed-client-id scheme
         // Consume the intent so a recreation cannot replay the same code
         // (authorization codes are single-use; replay = invalid_grant).
@@ -209,7 +260,7 @@ public class MainActivity extends Activity {
                 replyToken(cb);
                 notifyAuthEvent(true, null);
             } catch (Exception e) {
-                authError(cb, "تسجيل دخول Drive فشل عند تأكيد Google — ابعت صورة الشاشة دي لسند [" + e.getMessage() + "]");
+                authError(cb, "تسجيل دخول Drive فشل عند تأكيد Google — اتأكد من النت وحاول تاني، ولو اتكررت ابعت صورة الشاشة دي لسند [" + diag(e) + "]");
             }
         }).start();
     }
@@ -237,6 +288,7 @@ public class MainActivity extends Activity {
                 .putString("pending_state_enc", encrypt(pendingState))
                 .putLong("pending_started_at", System.currentTimeMillis())
                 .remove("last_error")
+                .remove("last_return")
                 .apply();
             String url = "https://accounts.google.com/o/oauth2/v2/auth"
                 + "?client_id=" + enc(CLIENT_ID)
@@ -261,20 +313,28 @@ public class MainActivity extends Activity {
         c.setRequestMethod("POST");
         c.setDoOutput(true);
         c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
-        c.setConnectTimeout(20000); c.setReadTimeout(20000);
-        try (OutputStream os = c.getOutputStream()) {
-            os.write(body.getBytes(StandardCharsets.UTF_8));
+        // Hard 15s timeouts: a stalled token exchange/refresh on weak
+        // LTE must fail with a message, never hang the sync bar.
+        c.setConnectTimeout(15000); c.setReadTimeout(15000);
+        try {
+            try (OutputStream os = c.getOutputStream()) {
+                os.write(body.getBytes(StandardCharsets.UTF_8));
+            }
+            int code = c.getResponseCode();
+            InputStream in = code < 400 ? c.getInputStream() : c.getErrorStream();
+            StringBuilder sb = new StringBuilder();
+            if (in != null) {
+                try (BufferedReader r = new BufferedReader(
+                        new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                    String line; while ((line = r.readLine()) != null) sb.append(line);
+                }
+            }
+            JSONObject j = sb.length() > 0 ? new JSONObject(sb.toString()) : new JSONObject();
+            if (code >= 400) throw new Exception("HTTP " + code + " " + j.optString("error", ""));
+            return j;
+        } finally {
+            c.disconnect();
         }
-        int code = c.getResponseCode();
-        InputStream in = code < 400 ? c.getInputStream() : c.getErrorStream();
-        StringBuilder sb = new StringBuilder();
-        try (BufferedReader r = new BufferedReader(
-                new InputStreamReader(in, StandardCharsets.UTF_8))) {
-            String line; while ((line = r.readLine()) != null) sb.append(line);
-        }
-        JSONObject j = new JSONObject(sb.toString());
-        if (code >= 400) throw new Exception("HTTP " + code + " " + j.optString("error", ""));
-        return j;
     }
 
     private synchronized void saveTokens(JSONObject tok) throws Exception {
@@ -340,6 +400,11 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
 
+    private static String diag(Exception e) {
+        String m = e.getMessage();
+        return e.getClass().getSimpleName() + (m != null ? ": " + m : "");
+    }
+
     private static String sha256Hex(String v) {
         try {
             byte[] d = MessageDigest.getInstance("SHA-256")
@@ -390,7 +455,7 @@ public class MainActivity extends Activity {
                 saveTokens(tok);
                 replyToken(cb);
             } catch (Exception e) {
-                String m = String.valueOf(e.getMessage());
+                String m = diag(e);
                 if (m.contains("invalid_grant")) {
                     prefs().edit().clear().apply();
                     accessToken = null; accessExpiresAt = 0;
@@ -473,6 +538,298 @@ public class MainActivity extends Activity {
             Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
     }
 
+    /* ---------------- Biometric unlock (Ahmed 2026-12-23) ----------------
+     * The vault password is wrapped (AES-GCM) by an AndroidKeyStore key
+     * that requires biometric (or device-credential) authentication for
+     * EVERY use and is invalidated when a new fingerprint/face is
+     * enrolled. Plaintext is never stored. Password login always stays
+     * available as fallback; if biometrics change/are removed, the key
+     * dies, we clear the enrollment, and Ahmed re-enables after a
+     * normal password login. Separate prefs file: Drive sign-out
+     * (prefs().clear()) must never wipe biometric enrollment. */
+    private static final String BIO_PREFS = "biometric_unlock";
+    private static final String BIO_ALIAS = "biometric_unlock_key";
+
+    private SharedPreferences bioPrefs() {
+        return getSharedPreferences(BIO_PREFS, MODE_PRIVATE);
+    }
+
+    private boolean bioEnabled() {
+        return bioPrefs().getBoolean("enabled", false)
+            && bioPrefs().getString("wrapped", null) != null;
+    }
+
+    /* BiometricManager result code, or -1 below API 28 (no framework
+     * BiometricPrompt). BIOMETRIC_SUCCESS=0 means usable now. */
+    private int bioCanAuthenticate() {
+        if (Build.VERSION.SDK_INT < 28) return -1;
+        try {
+            BiometricManager bm = (BiometricManager)
+                getSystemService(Context.BIOMETRIC_SERVICE);
+            if (bm == null) return -1;
+            if (Build.VERSION.SDK_INT >= 30) {
+                return bm.canAuthenticate(
+                    BiometricManager.Authenticators.BIOMETRIC_STRONG
+                    | BiometricManager.Authenticators.DEVICE_CREDENTIAL);
+            }
+            return bm.canAuthenticate();
+        } catch (Exception e) { return -1; }
+    }
+
+    private SecretKey bioKey(boolean create) throws Exception {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (create && ks.containsAlias(BIO_ALIAS)) ks.deleteEntry(BIO_ALIAS);
+        if (!ks.containsAlias(BIO_ALIAS)) {
+            if (!create) return null;
+            KeyGenParameterSpec.Builder b = new KeyGenParameterSpec.Builder(
+                    BIO_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setUserAuthenticationRequired(true)
+                .setInvalidatedByBiometricEnrollment(true);
+            if (Build.VERSION.SDK_INT >= 30) {
+                b.setUserAuthenticationParameters(0,
+                    KeyProperties.AUTH_BIOMETRIC_STRONG
+                    | KeyProperties.AUTH_DEVICE_CREDENTIAL);
+            } else {
+                b.setUserAuthenticationValidityDurationSeconds(-1);
+            }
+            KeyGenerator kg = KeyGenerator.getInstance(
+                KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+            kg.init(b.build());
+            return kg.generateKey();
+        }
+        return ((KeyStore.SecretKeyEntry) ks.getEntry(BIO_ALIAS, null)).getSecretKey();
+    }
+
+    private void bioClear() {
+        bioPrefs().edit().clear().apply();
+        try {
+            KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            if (ks.containsAlias(BIO_ALIAS)) ks.deleteEntry(BIO_ALIAS);
+        } catch (Exception ignored) {}
+    }
+
+    private BiometricPrompt bioPrompt(String subtitle) {
+        return bioPrompt("فتح البرنامج بالبصمة", subtitle);
+    }
+
+    private BiometricPrompt bioPrompt(String title, String subtitle) {
+        BiometricPrompt.Builder b = new BiometricPrompt.Builder(this)
+            .setTitle(title)
+            .setSubtitle(subtitle)
+            .setDescription("المهندس لخدمات الإسكان — أو استخدم قفل الشاشة، وكلمة السر شغالة دايماً كبديل");
+        if (Build.VERSION.SDK_INT >= 30) {
+            b.setAllowedAuthenticators(
+                BiometricManager.Authenticators.BIOMETRIC_STRONG
+                | BiometricManager.Authenticators.DEVICE_CREDENTIAL);
+        } else {
+            b.setDeviceCredentialAllowed(true);
+        }
+        return b.build();
+    }
+
+    private void bioReply(int cb, boolean ok, String code, String message, String pass) {
+        try {
+            JSONObject j = new JSONObject();
+            j.put("ok", ok);
+            if (code != null) j.put("code", code);
+            if (message != null) j.put("message", message);
+            if (pass != null) j.put("pass", pass);
+            String js = "window.__androidBioCb && window.__androidBioCb("
+                + cb + "," + JSONObject.quote(j.toString()) + ")";
+            runOnUiThread(() -> webView.evaluateJavascript(js, null));
+        } catch (Exception ignored) {}
+    }
+
+    private String bioErrorMessage(int errCode) {
+        switch (errCode) {
+            case BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED:
+            case BiometricPrompt.BIOMETRIC_ERROR_CANCELED:
+                return "اتلغى الفتح بالبصمة — اكتب كلمة السر للدخول";
+            case BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT:
+            case BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT_PERMANENT:
+                return "البصمة مقفولة مؤقتاً من كتر المحاولات — اكتب كلمة السر للدخول";
+            case BiometricPrompt.BIOMETRIC_ERROR_NO_BIOMETRICS:
+                return "مفيش بصمة متسجلة على الفون — سجّل بصمتك من إعدادات الفون الأول، أو اكتب كلمة السر";
+            case BiometricPrompt.BIOMETRIC_ERROR_HW_NOT_PRESENT:
+            case BiometricPrompt.BIOMETRIC_ERROR_HW_UNAVAILABLE:
+                return "البصمة مش متاحة على الجهاز ده دلوقتي — اكتب كلمة السر للدخول";
+            default:
+                return "الفتح بالبصمة ما كملش — اكتب كلمة السر للدخول";
+        }
+    }
+
+    private void bioEnable(int cb, String pass) {
+        if (Build.VERSION.SDK_INT < 28 || bioCanAuthenticate() != 0) {
+            bioReply(cb, false, "unavailable",
+                "البصمة مش متاحة أو مش متسجلة على الفون — سجّل بصمتك من إعدادات الفون الأول", null);
+            return;
+        }
+        try {
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            /* app20: reuse the existing key instead of deleting it
+               before the prompt — cancelling the re-save prompt after
+               a password change used to destroy fingerprint unlock
+               entirely (Ahmed: «البرنامج ما بيفتحش بالبصمة خالص»).
+               Only a permanently invalidated key (fingerprint
+               enrollment changed) is recreated. */
+            try {
+                cipher.init(Cipher.ENCRYPT_MODE, bioKey(false) != null
+                    ? bioKey(false) : bioKey(true));
+            } catch (KeyPermanentlyInvalidatedException e) {
+                cipher.init(Cipher.ENCRYPT_MODE, bioKey(true));
+            }
+            BiometricPrompt prompt = bioPrompt("أكّد بصمتك لتفعيل الفتح بالبصمة");
+            prompt.authenticate(new BiometricPrompt.CryptoObject(cipher),
+                new CancellationSignal(), getMainExecutor(),
+                new BiometricPrompt.AuthenticationCallback() {
+                    @Override
+                    public void onAuthenticationSucceeded(
+                            BiometricPrompt.AuthenticationResult result) {
+                        try {
+                            Cipher c = result.getCryptoObject().getCipher();
+                            byte[] iv = c.getIV();
+                            byte[] ct = c.doFinal(pass.getBytes(StandardCharsets.UTF_8));
+                            bioPrefs().edit()
+                                .putBoolean("enabled", true)
+                                .putString("iv", Base64.encodeToString(iv, Base64.NO_WRAP))
+                                .putString("wrapped", Base64.encodeToString(ct, Base64.NO_WRAP))
+                                .apply();
+                            bioReply(cb, true, null, null, null);
+                        } catch (Exception e) {
+                            bioReply(cb, false, "error",
+                                "تفعيل البصمة ما كملش — ادخل بكلمة السر وحاول تاني", null);
+                        }
+                    }
+                    @Override
+                    public void onAuthenticationError(int errCode, CharSequence errString) {
+                        /* app20: cancelling must not clear an existing
+                           enrollment; JS decides (stale wrapped copy
+                           after a password change is disabled there). */
+                        bioReply(cb, false, "cancelled", bioErrorMessage(errCode), null);
+                    }
+                });
+        } catch (Exception e) {
+            bioReply(cb, false, "error",
+                "تفعيل البصمة ما كملش — ادخل بكلمة السر وحاول تاني", null);
+        }
+    }
+
+    private void bioUnlock(int cb) {
+        if (!bioEnabled()) {
+            bioReply(cb, false, "not-enabled",
+                "الفتح بالبصمة مش مفعّل — ادخل بكلمة السر وفعّله من جوه البرنامج", null);
+            return;
+        }
+        try {
+            byte[] iv = Base64.decode(bioPrefs().getString("iv", ""), Base64.NO_WRAP);
+            byte[] ct = Base64.decode(bioPrefs().getString("wrapped", ""), Base64.NO_WRAP);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, bioKey(false),
+                new GCMParameterSpec(128, iv));
+            BiometricPrompt prompt = bioPrompt("حط صباعك على البصمة لفتح البرنامج");
+            prompt.authenticate(new BiometricPrompt.CryptoObject(cipher),
+                new CancellationSignal(), getMainExecutor(),
+                new BiometricPrompt.AuthenticationCallback() {
+                    @Override
+                    public void onAuthenticationSucceeded(
+                            BiometricPrompt.AuthenticationResult result) {
+                        try {
+                            Cipher c = result.getCryptoObject().getCipher();
+                            String pass = new String(c.doFinal(ct), StandardCharsets.UTF_8);
+                            bioReply(cb, true, null, null, pass);
+                        } catch (Exception e) {
+                            bioReply(cb, false, "error",
+                                "الفتح بالبصمة ما كملش — اكتب كلمة السر للدخول", null);
+                        }
+                    }
+                    @Override
+                    public void onAuthenticationError(int errCode, CharSequence errString) {
+                        bioReply(cb, false, "cancelled", bioErrorMessage(errCode), null);
+                    }
+                });
+        } catch (KeyPermanentlyInvalidatedException e) {
+            // Fingerprint/face enrollment changed: key is dead by design.
+            bioClear();
+            bioReply(cb, false, "invalidated",
+                "بصمة الفون اتغيرت فالفتح بالبصمة اتلغى للأمان — ادخل بكلمة السر وفعّله من جديد", null);
+        } catch (Exception e) {
+            bioReply(cb, false, "error",
+                "الفتح بالبصمة ما كملش — اكتب كلمة السر للدخول", null);
+        }
+    }
+
+    /* app18: fresh fingerprint confirmation before changing the
+       password in a fingerprint-unlocked session (Ahmed forgot the
+       password). Proves presence only: no password is returned, the
+       wrapped copy is untouched, and cancelling never clears the
+       biometric enrollment. */
+    private void bioConfirm(int cb) {
+        if (Build.VERSION.SDK_INT < 28 || bioCanAuthenticate() != 0) {
+            bioReply(cb, false, "unavailable",
+                "البصمة مش متاحة أو مش متسجلة على الفون", null);
+            return;
+        }
+        try {
+            BiometricPrompt prompt = bioPrompt(
+                "تأكيد تغيير كلمة السر",
+                "حط صباعك على البصمة لتأكيد تغيير كلمة السر");
+            prompt.authenticate(new CancellationSignal(), getMainExecutor(),
+                new BiometricPrompt.AuthenticationCallback() {
+                    @Override
+                    public void onAuthenticationSucceeded(
+                            BiometricPrompt.AuthenticationResult result) {
+                        bioReply(cb, true, null, null, null);
+                    }
+                    @Override
+                    public void onAuthenticationError(int errCode, CharSequence errString) {
+                        bioReply(cb, false, "cancelled",
+                            "البصمة ما اتأكدتش — كلمة السر ما اتغيرتش", null);
+                    }
+                });
+        } catch (Exception e) {
+            bioReply(cb, false, "error",
+                "البصمة ما اتأكدتش — كلمة السر ما اتغيرتش", null);
+        }
+    }
+
+    public class BioBridge {
+        @JavascriptInterface
+        public void bioStatus(int cb, String arg) {
+            try {
+                JSONObject j = new JSONObject();
+                j.put("ok", true);
+                j.put("available", bioCanAuthenticate() == 0);
+                j.put("enabled", bioEnabled());
+                String js = "window.__androidBioCb && window.__androidBioCb("
+                    + cb + "," + JSONObject.quote(j.toString()) + ")";
+                runOnUiThread(() -> webView.evaluateJavascript(js, null));
+            } catch (Exception ignored) {}
+        }
+        @JavascriptInterface
+        public void bioEnable(int cb, String pass) {
+            runOnUiThread(() -> MainActivity.this.bioEnable(cb, pass == null ? "" : pass));
+        }
+        @JavascriptInterface
+        public void bioUnlock(int cb, String arg) {
+            runOnUiThread(() -> MainActivity.this.bioUnlock(cb));
+        }
+        @JavascriptInterface
+        public void bioDisable(int cb, String arg) {
+            bioClear();
+            bioReply(cb, true, null, null, null);
+        }
+        @JavascriptInterface
+        public void bioConfirm(int cb, String arg) {
+            runOnUiThread(() -> MainActivity.this.bioConfirm(cb));
+        }
+    }
+
+
     public class DriveBridge {
         @JavascriptInterface
         public void driveSignIn(int cb, String arg) {
@@ -502,7 +859,9 @@ public class MainActivity extends Activity {
                 JSONObject j = new JSONObject();
                 j.put("ok", true);
                 j.put("signedIn", hasSession());
+                j.put("pendingSignIn", signInInFlight);
                 j.put("expiresAt", accessExpiresAt);
+                j.put("lastReturn", lastReturnDiag());
                 String lastError = prefs().getString("last_error", null);
                 if (lastError != null) j.put("lastError", lastError);
                 replyJson(cb, j);

@@ -1,11 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.ahmed.housing"
-    android:versionCode="6"
-    android:versionName="1.0">
+    android:versionCode="20"
+    android:versionName="2.1">
 
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="35" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
 
     <application
         android:label="@string/app_name"
@@ -22,12 +23,19 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Google OAuth redirect: com.googleusercontent.apps.1062990595339-t6psoi59b5meavlr99kcujkjfouef39q:/oauth2redirect -->
+            <!-- Google OAuth redirect (app8 fix, Ahmed 2026-12-23 00:53):
+                 redirect URI is scheme:/oauth2redirect (ONE slash), so it
+                 has NO authority/host (Uri host=null, path=/oauth2redirect).
+                 The old filter also declared an empty host and a path,
+                 which never matches a hostless URI, so the browser
+                 redirect was never dispatched to this activity.
+                 Scheme-ONLY filter is the AppAuth pattern; the scheme is
+                 unique to this app's Android OAuth client. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="com.googleusercontent.apps.1062990595339-t6psoi59b5meavlr99kcujkjfouef39q" android:host="" android:path="/oauth2redirect" />
+                <data android:scheme="com.googleusercontent.apps.1062990595339-t6psoi59b5meavlr99kcujkjfouef39q" />
             </intent-filter>
         </activity>
     </application>

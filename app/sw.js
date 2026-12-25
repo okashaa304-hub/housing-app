@@ -5,7 +5,7 @@
  */
 'use strict';
 
-var CACHE_VERSION = 'housing-shell-v9';
+var CACHE_VERSION = 'housing-shell-v20';
 var SHELL = [
   './',
   './index.html',
@@ -13,6 +13,7 @@ var SHELL = [
   './ui/styles.css',
   './ui/app.js',
   './ui/sync-ui.js',
+  './ui/mobile-login.js',
   './sync/engine.mjs',
   './sync/merge.mjs',
   './sync/records.mjs',
@@ -54,6 +55,7 @@ self.addEventListener('fetch', function (e) {
   if (req.method !== 'GET') return;
   var url = new URL(req.url);
   if (url.origin !== self.location.origin) return; /* never intercept APIs/Drive */
+  if (/\/(version\.json|downloads\/)/.test(url.pathname)) return; /* update check + APK: network only, never cached */
 
   /* navigations: shell from cache (offline-first), refresh in background */
   if (req.mode === 'navigate') {

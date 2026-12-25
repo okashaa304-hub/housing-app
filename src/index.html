@@ -235,7 +235,7 @@ function waRender(){
     <div class="li-line"><i></i><b>◆</b><i></i></div>
     <h1 class="li-h">كل بيت بيبدأ بحلم…</h1>
     <p>مع المهندس لخدمات الإسكان، نساعدك تخطو أول خطوة نحو سكن يناسبك ويناسب أسرتك.</p>
-    <p>من البحث عن الوحدة المناسبة، إلى متابعة إجراءات الحجز والتعاقد، نحرص على تقديم خدمة واضحة واهتمام بكل التفاصيل، عشان تكون رحلة البحث عن بيتك أسهل وأكثر راحة.</p>
+    <p>مع البحث عن الوحدة المناسبة، إلى متابعة إجراءات الحجز والتعاقد، نحرص على تقديم خدمة واضحة واهتمام بكل التفاصيل، عشان تكون رحلة البحث عن بيتك أسهل وأكثر راحة.</p>
     <p class="li-q">شركة المهندس لخدمات الإسكان… بنقرّب لك حلم البيت، ونساعدك تلاقي المكان اللي تبدأ فيه حكايتك.</p>
     <div class="li-line"><i></i><b>◆</b><i></i></div>
     <p class="li-s">شركة المهندس لخدمات الإسكان شركة تعمل في مجال الخدمات المرتبطة بالإسكان، وتهدف إلى مساعدة العملاء في الوصول إلى خيارات سكنية مناسبة وتيسير خطوات البحث والمتابعة. تركز الشركة على التواصل الواضح، وفهم احتياجات العملاء، وتقديم تجربة خدمة منظمة.</p>
@@ -371,13 +371,24 @@ function waRender(){
         <div class="grid">
           <div class="field"><label>اسم العميل</label><input id="f_name"></div>
           <div class="field"><label>رقم الهاتف</label><input id="f_phone" inputmode="tel"></div>
-          <div class="field"><label>نوع الإعلان</label>
-            <select id="f_ad" onchange="toggleEmail()">
+          <div class="field ad-field"><label>نوع الإعلان</label>
+            <div class="adwrap">
+            <select id="f_ad" onchange="onAdChange()">
               <option value="">— اختر —</option>
-              <option value="تسليم 3 سنين">تسليم 3 سنين</option>
-              <option value="جاهزة التسليم">جاهزة التسليم</option>
-              <option value="تظلمات">تظلمات</option>
-            </select></div>
+              <option value="إسكان اجتماعي 7 (2025)">إسكان اجتماعي 7 (2025)</option>
+              <option value="إسكان اجتماعي 9 (2027)">إسكان اجتماعي 9 (2027)</option>
+              <option value="التظلمات (9) (2027)">التظلمات (9) (2027)</option>
+              <option value="الإيجار منتهي بالتملك (2026)">الإيجار منتهي بالتملك (2026)</option>
+              <option value="السكن البديل (2025)">السكن البديل (2025)</option>
+              <option value="متوسط الدخل (2025)">متوسط الدخل (2025)</option>
+              <option value="مسكن 6 (2025)">مسكن 6 (2025)</option>
+              <option value="مسكن 7 (2026)">مسكن 7 (2026)</option>
+            </select>
+            <div id="social9SubWrap" class="ad-sub" style="display:none" role="group" aria-label="تسليم إسكان اجتماعي 9">
+              <button type="button" class="ad-sub-btn" data-sub="جاهزة التسليم" aria-pressed="false" onclick="pickSocial9Sub('جاهزة التسليم')">جاهزة التسليم</button>
+              <button type="button" class="ad-sub-btn" data-sub="تسليم 3 سنين" aria-pressed="false" onclick="pickSocial9Sub('تسليم 3 سنين')">تسليم 3 سنين</button>
+            </div>
+            </div></div>
           <div class="field"><label>رقم الواتس</label><input id="f_wa" inputmode="tel"><button type="button" class="wa-btn" onclick="openWA()" title="فتح محادثة واتساب مع الرقم" aria-label="واتساب"><svg viewBox="0 0 24 24" width="22" height="22"><path fill="#fff" d="M12.04 2a9.9 9.9 0 0 0-8.5 14.9L2 22l5.25-1.5A9.9 9.9 0 1 0 12.04 2zm0 1.8a8.1 8.1 0 1 1-4.2 15l-.3-.18-3.1.88.9-3-.2-.32A8.1 8.1 0 0 1 12.04 3.8zM8.6 7.4c-.2 0-.5.07-.75.35-.25.28-1 1-1 2.4s1.03 2.8 1.17 3c.15.2 2 3.2 4.95 4.35 2.45.97 2.95.78 3.48.73.53-.05 1.7-.7 1.95-1.37.24-.68.24-1.26.17-1.38-.07-.12-.27-.2-.56-.34-.3-.15-1.7-.84-1.97-.94-.27-.1-.46-.15-.65.15-.2.3-.75.94-.92 1.13-.17.2-.34.22-.63.07-.3-.15-1.25-.46-2.37-1.46-.88-.78-1.47-1.75-1.64-2.05-.17-.3-.02-.46.13-.6.13-.13.3-.34.44-.5.15-.17.2-.3.3-.5.1-.2.05-.37-.02-.52-.07-.15-.65-1.6-.9-2.18-.23-.56-.47-.48-.65-.49z"></path></svg></button></div>
           <div class="field"><label>المحافظة</label>
             <select id="f_city">
@@ -413,7 +424,7 @@ function waRender(){
           <div class="field"><label>رقم التسجيل</label><input id="f_reg"></div>
           <div class="field"><label>الدفع</label><input id="f_paid" inputmode="decimal"></div>
           <div class="field"><label>الباسورد</label><input id="f_pass"></div>
-          <div class="field full" id="fEmailWrap"><label>الايميل</label><input id="f_email" type="email" dir="ltr" inputmode="email" autocomplete="off"></div>
+          <div class="field full" id="fEmailWrap" style="display:none"><label>الايميل</label><input id="f_email" type="email" dir="ltr" inputmode="email" autocomplete="off"></div>
           <div class="field full" id="fReasonWrap" style="display:none"><label>السبب</label><input id="f_reason"></div>
           <div class="field f-cert"><label>الشهادة</label><input id="f_cert"></div>
           <div class="field f-file"><label>الملف</label><div id="f_file" class="filebox" onclick="openFiles()">اضغط هنا لإضافة ملف العميل</div></div>
@@ -425,6 +436,7 @@ function waRender(){
     <div style="text-align:center">
       <button class="link" onclick="changeLogin()">تغيير كلمة السر</button>
       <button class="link" onclick="setupRecovery()">الاسم السري لاسترداد كلمة السر</button>
+      <button class="link" onclick="checkForUpdates()">التحقق من التحديثات</button>
       <button class="link" onclick="logout()">تسجيل خروج</button>
     </div>
     <div class="appfoot">المهندس لخدمات الاسكان • خبرة • مصداقية • إنجاز</div>
@@ -435,7 +447,7 @@ function waRender(){
   </div>
 </div>
 
-<!-- ========== شاشة اسكان اجتماعي ========== -->
+<!-- ========== شاشة بيانات العملاء (الشيتات الثمانية) ========== -->
 <div id="dataScreen" class="wrap wide hidden">
   <div class="frame">
     <div class="ledclock"></div>
@@ -447,8 +459,14 @@ function waRender(){
       <div class="sheet-txt"><div class="mt">بيانات العملاء</div><div class="ms">المهندس لخدمات الاسكان • خبرة • مصداقية • إنجاز</div></div>
     </div>
     <div class="tabs">
-      <button id="tab1" class="tab on" onclick="setSheet(1)">اسكان اجتماعي</button>
-      <button id="tab3" class="tab" onclick="setSheet(3)">التظلمات</button>
+      <button id="tab5" class="tab" onclick="setSheet(5)">إسكان اجتماعي 7 (2025)</button>
+      <button id="tab1" class="tab on" onclick="setSheet(1)">إسكان اجتماعي 9 (2027)</button>
+      <button id="tab3" class="tab" onclick="setSheet(3)">التظلمات (9) (2027)</button>
+      <button id="tab2" class="tab" onclick="setSheet(2)">الإيجار منتهي بالتملك (2026)</button>
+      <button id="tab6" class="tab" onclick="setSheet(6)">السكن البديل (2025)</button>
+      <button id="tab8" class="tab" onclick="setSheet(8)">متوسط الدخل (2025)</button>
+      <button id="tab7" class="tab" onclick="setSheet(7)">مسكن 6 (2025)</button>
+      <button id="tab4" class="tab" onclick="setSheet(4)">مسكن 7 (2026)</button>
     </div>
     <div id="sheetBar">
       <div class="field" id="bookBar"><label>الكراسة</label><div id="bookBox" class="filebox" onclick="openSheetBook()">اضغط هنا لإضافة الكراسة (PDF أو صور)</div></div>
@@ -729,5 +747,7 @@ function waRender(){
 
 <script src="storage/storage.js"></script>
 <script src="ui/app.js"></script>
+<script src="ui/biometric.js"></script>
+<script src="ui/mobile-login.js"></script>
 <script src="storage/importer.js"></script>
 <script src="ui/sync-ui.js"></script></body></html>

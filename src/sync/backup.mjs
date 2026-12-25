@@ -25,6 +25,29 @@ export function isBackupName(name) {
   return BACKUP_RE.test(name);
 }
 
+/* app19 (Ahmed approved 2026-12-25): before replacing an unopenable
+ * Drive vault with this device's data, the old ciphertext is copied
+ * verbatim to a clearly named dated file. The name deliberately does
+ * NOT match BACKUP_RE, so backup rotation can never delete it — it is
+ * the only copy of the old vault and stays until Ahmed removes it. */
+const PRE_REPLACE_RE = /^vault-قبل-الاستبدال-\d{4}-\d{2}-\d{2}-\d{4}(?:-\d+)?\.enc$/;
+
+export function preReplaceBackupNameFor(date = new Date(), existingNames = []) {
+  const d = date instanceof Date ? date : new Date(date);
+  const base = `vault-قبل-الاستبدال-${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+    + `-${pad(d.getHours())}${pad(d.getMinutes())}`;
+  const taken = new Set(existingNames);
+  if (!taken.has(`${base}.enc`)) return `${base}.enc`;
+  for (let i = 2; ; i++) {
+    const name = `${base}-${i}.enc`;
+    if (!taken.has(name)) return name;
+  }
+}
+
+export function isPreReplaceBackupName(name) {
+  return PRE_REPLACE_RE.test(name);
+}
+
 /** Sortable key: chronological, collision suffix as tie-break. */
 export function backupSortKey(name) {
   const m = BACKUP_RE.exec(name);

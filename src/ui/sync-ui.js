@@ -73,9 +73,19 @@ function androidBridge() {
     pending.set(id, { resolve, reject });
     try { native[method](id, arg === undefined ? '' : String(arg)); }
     catch (e) { pending.delete(id); reject(e); }
+    // Hard timeouts (Ahmed 2026-12-23: stuck «جارٍ المزامنة…» over a
+    // minute, button disabled). Status/token calls resolve or fail in
+    // 20s; browser sign-in gets 150s for Ahmed to complete the chooser,
+    // with the signIn() watchdog + native onResume cancel resolving it
+    // far sooner in every real path. State always resolves.
+    const limit = method === 'driveSignIn' ? 150000 : 20000;
     setTimeout(() => {
-      if (pending.delete(id)) reject(new Error('تسجيل دخول Drive أخد وقت طويل — حاول تاني'));
-    }, 5 * 60 * 1000);
+      if (pending.delete(id)) {
+        const e = new Error('الاتصال بـ Drive أخد وقت طويل ومفيش رد — اتأكد من النت ودوس تسجيل دخول Drive تاني');
+        e.code = 'timeout';
+        reject(e);
+      }
+    }, limit);
   });
   return {
     isAndroid: true,
@@ -113,6 +123,7 @@ let wasUnlocked = false;
 let lastConflictSig = '';
 let drivePassPromptShown = false;
 let lastSyncOutcome = '';
+let lastSyncResult = null;
 
 const LABELS = {
   synced: 'متزامن ✔',
@@ -275,7 +286,45 @@ async function signIn() {
     setStatus('syncing', desktopBridge
       ? 'جارٍ الاتصال بـ Drive — لو فتح المتصفح لتسجيل دخول Google كمّل هناك وارجع للبرنامج…'
       : 'فتح تسجيل دخول Google…');
-    await requestToken(false);
+    if (desktopBridge && desktopBridge.isAndroid) {
+      // Watchdog: poll native status while waiting. If the session
+      // completed but the JS callback was lost (activity recreation),
+      // proceed to sync instead of hanging. If native reports no
+      // pending browser sign-in and no session for 20s (stalled token
+      // refresh), fail fast with a clear message. Browser-pending
+      // waits for Ahmed (native onResume cancels if he returns
+      // without completing).
+      const startedAt = Date.now();
+      let watchdogTimer = null;
+      const watchdog = new Promise((resolve) => {
+        watchdogTimer = setInterval(async () => {
+          try {
+            const r = await desktopBridge.driveStatus();
+            if (r && r.signedIn) resolve('signed-in');
+            else if (r && !r.pendingSignIn && Date.now() - startedAt > 20000) {
+              resolve('stuck');
+            }
+          } catch (e) { /* status poll is best-effort */ }
+        }, 4000);
+      });
+      try {
+        const outcome = await Promise.race([
+          requestToken(false).then(() => 'token'),
+          watchdog,
+        ]);
+        if (outcome === 'signed-in' && !tokenValid()) {
+          token = { access_token: null, expiresAt: 0 };
+        } else if (outcome === 'stuck') {
+          const e = new Error('الاتصال بـ Drive واقف ومفيش رد — اتأكد من النت ودوس تسجيل دخول Drive تاني');
+          e.code = 'timeout';
+          throw e;
+        }
+      } finally {
+        if (watchdogTimer) clearInterval(watchdogTimer);
+      }
+    } else {
+      await requestToken(false);
+    }
     signingIn = false;
     autoAuthBlocked = false;
     await syncNow(pendingDrivePassword ? { drivePassword: pendingDrivePassword } : {});
@@ -325,11 +374,18 @@ async function recheckNativeSession() {
 }
 window.__androidDriveAuth = (json) => {
   let r; try { r = JSON.parse(json); } catch (e) { return; }
-  if (signingIn) return; // the pending signIn() promise handles it
-  if (r && r.ok) recheckNativeSession();
-  else if (r && r.message) {
+  if (r && r.ok) {
+    // signingIn: the signIn() watchdog polls native status and will
+    // proceed within seconds even if the callback was lost.
+    if (!signingIn) recheckNativeSession();
+  } else if (r && r.message) {
+    // Never leave the bar stuck «جارٍ المزامنة…» with a disabled
+    // button: surface the failure and re-enable sign-in immediately,
+    // even if the pending JS promise never settles.
+    signingIn = false;
     lastShownAuthError = r.message;
     setStatus('signed-out', r.message);
+    render();
   }
 };
 document.addEventListener('visibilitychange', () => {
@@ -338,6 +394,49 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('focus', () => {
   recheckNativeSession(); triggerAutoThrottled();
 });
+
+/* app19: «بيانات الفون» on the phone, «بيانات الجهاز ده» elsewhere. */
+function deviceDataLabel() {
+  return (desktopBridge && desktopBridge.isAndroid)
+    ? 'بيانات الفون' : 'بيانات الجهاز ده';
+}
+function deviceDataBaLabel() {
+  return (desktopBridge && desktopBridge.isAndroid)
+    ? 'ببيانات الفون' : 'ببيانات الجهاز ده';
+}
+
+/* Build the sync engine for this device (shared by syncNow and the
+ * app19 Drive-vault replacement). Password/master key stay inside
+ * window.__vault.createSyncEngine; previousPassword is the pending
+ * rotation stash, in memory only. */
+async function buildEngine(drivePassword = '', silent = false) {
+  await loadModules();
+  const m = mem();
+  stampMem(m);
+  const mt = m[SYNC_META_KEY];
+  const drive = new GoogleDriveAdapter({
+    clientId: desktopBridge
+      ? (desktopBridge.isAndroid ? GOOGLE_OAUTH.androidClientId : GOOGLE_OAUTH.desktopClientId)
+      : GOOGLE_OAUTH.webClientId,
+    getAccessToken: (force) => getAccessToken(force, { silent }),
+  });
+  let previousPassword = null;
+  try {
+    if (window.__vault.pendingRotationPassword) {
+      previousPassword = await window.__vault.pendingRotationPassword();
+    }
+  } catch (e) { previousPassword = null; }
+  const engine = await window.__vault.createSyncEngine(drive, {
+    deviceId: mt.deviceId,
+    vault: memToVault(m),
+    baseVersions: mt.baseVersions || {},
+    dirty: mt.dirty || [],
+    online: navigator.onLine, // hint only — engine always attempts
+    passwordOverride: drivePassword || undefined,
+    previousPassword: previousPassword || undefined,
+  });
+  return { engine, m };
+}
 
 async function syncNow(opts = {}) {
   const auto = !!opts.auto;
@@ -368,26 +467,10 @@ async function syncNow(opts = {}) {
   setStatus('syncing', auto ? 'مزامنة تلقائية…' : '');
   try {
     if (!tokenValid()) await getAccessToken(false, { silent: true });
-    await loadModules();
-    const m = mem();
-    stampMem(m);
-    const mt = m[SYNC_META_KEY];
-    const drive = new GoogleDriveAdapter({
-      clientId: desktopBridge
-        ? (desktopBridge.isAndroid ? GOOGLE_OAUTH.androidClientId : GOOGLE_OAUTH.desktopClientId)
-        : GOOGLE_OAUTH.webClientId,
-      getAccessToken: (force) => getAccessToken(force, { silent: auto }),
-    });
-    const engine = await window.__vault.createSyncEngine(drive, {
-      deviceId: mt.deviceId,
-      vault: memToVault(m),
-      baseVersions: mt.baseVersions || {},
-      dirty: mt.dirty || [],
-      online: navigator.onLine, // hint only — engine always attempts
-      passwordOverride: drivePassword || undefined,
-    });
+    const { engine, m } = await buildEngine(drivePassword, auto);
     lastEngine = engine;
     const result = await engine.sync();
+    lastSyncResult = result;
     const state = engine.exportState();
     applyVaultToMem(m, state.vault, {
       baseVersions: state.baseVersions,
@@ -395,6 +478,12 @@ async function syncNow(opts = {}) {
     });
     window.__vault.applySyncLists(m.cust_db_v1, m.cust_trash_v1);
     await window.__vault.flush();
+    if (['synced', 'created', 'conflict'].includes(result.status)
+        && window.__vault.clearPendingRotation) {
+      /* Remote vault now opens with the current password (rotated or
+         already did): the stashed previous password is deleted. */
+      try { await window.__vault.clearPendingRotation(); } catch (e) {}
+    }
     if (drivePassword && ['synced', 'conflict', 'schema-pause'].includes(result.status)) {
       // The Drive vault decrypted with this password: unify this
       // device's program password on it so future syncs just work.
@@ -440,14 +529,31 @@ async function syncNow(opts = {}) {
     } else if (e && e.code === 'WRONG_PASSWORD') {
       lastSyncOutcome = 'wrong-password';
       pendingDrivePassword = '';
-      setStatus('error', 'خزنة Drive مش بتتفتح بكلمة سر البرنامج الحالية — البيانات المحلية زي ما هي');
-      // Auto-sync must not reopen this modal every cycle: once per
-      // unlock (manual مزامنة الآن always shows it).
-      if (!auto || !drivePassPromptShown) {
+      /* app18/app19: during a pending rotation neither the new nor
+         the previous phone password opened the Drive vault. Local
+         data is untouched. The prompt still shows (once per unlock
+         for auto-sync; manual مزامنة الآن always shows it) because
+         since app19 it carries the way out Ahmed approved:
+         «استبدال خزنة Drive ببيانات الفون» after an explicit
+         confirmation — typing a forgotten Drive password is no
+         longer the only option, and nothing loops by itself. */
+      const rotating = !!(window.__vault.hasPendingRotation
+        && window.__vault.hasPendingRotation());
+      setStatus('error', rotating
+        ? 'خزنة Drive مش بتتفتح لا بكلمة السر الجديدة ولا باللي كانت على الفون — البيانات على الفون زي ما هي والمزامنة واقفة'
+        : 'خزنة Drive مش بتتفتح بكلمة سر البرنامج الحالية — البيانات المحلية زي ما هي');
+      /* app20: never show the Drive-password/replacement dialog on
+         the login screen during a gear password change — it appears
+         after Ahmed enters and presses مزامنة الآن. */
+      if (window.__gearPasswordChangeSync) {
+        /* status text above already explains; no dialog here */
+      } else if (!auto || !drivePassPromptShown) {
         drivePassPromptShown = true;
         showDrivePasswordPrompt(drivePassword
-          ? 'كلمة سر خزنة Drive اللي كتبتها مش صح — جرّب كلمة السر اللي عملتها أول مرة في المتصفح.'
-          : '');
+          ? 'كلمة سر خزنة Drive اللي كتبتها مش صح — جرّب كلمة السر اللي عملتها أول مرة في المتصفح، أو استبدل خزنة Drive ' + deviceDataBaLabel() + ' من الزر اللي تحت.'
+          : (rotating
+            ? 'خزنة Drive مش بتتفتح لا بكلمة السر الجديدة ولا باللي كانت على الفون. لو مش متذكر كلمة سرها، استبدلها ' + deviceDataBaLabel() + ' من الزر اللي تحت.'
+            : ''));
       }
     } else setStatus('error', (e && e.message) || String(e));
   } finally {
@@ -479,6 +585,23 @@ async function autoSync() {
   if (!hasSession()) { render(); return; } // button stays, no popup
   await syncNow({ auto: true });
 }
+
+/* app18: right after a password change, try one silent sync so the
+   Drive vault is re-encrypted with the new password immediately.
+   Never opens a sign-in popup; with no session / offline the pending
+   rotation stays stashed and the next auto-sync completes it. */
+window.__syncAfterPasswordChange = async () => {
+  if (!unlocked()) return { attempted: false, outcome: 'locked' };
+  if (!hasSession()) { render(); return { attempted: false, outcome: 'no-session' }; }
+  lastSyncOutcome = '';
+  lastSyncResult = null;
+  await syncNow({ auto: true });
+  return {
+    attempted: true,
+    outcome: lastSyncOutcome || status || 'pending',
+    result: lastSyncResult,
+  };
+};
 /* Focus/visibility/periodic triggers share a minimum gap so returning
  * to the window repeatedly does not hammer Drive. */
 function triggerAutoThrottled() {
@@ -517,6 +640,15 @@ function showDrivePasswordPrompt(errorMsg = '') {
     + 'onclick="window.__syncDrivePasswordSubmit()">افتح خزنة Drive وزامن</button>'
     + '<button class="btn b-black" style="width:auto;padding:8px 22px;font-size:16px" '
     + 'onclick="window.__syncDrivePasswordCancel()">إلغاء</button></div>'
+    /* app19: this dialog only opens after the Drive vault failed to
+       open with the current (and pending-rotation previous) password,
+       which is exactly when replacing it is offered. */
+    + '<div style="border-top:1px solid #d5dcef;margin-top:14px;padding-top:12px;text-align:center">'
+    + '<div style="color:#345;font-size:14px;line-height:1.8;margin-bottom:8px">'
+    + 'مش متذكر كلمة سر خزنة Drive؟ تقدر تخلي ' + deviceDataLabel()
+    + ' هي خزنة Drive الجديدة بكلمة سر البرنامج الحالية.</div>'
+    + '<button class="btn b-red" style="width:auto;padding:8px 22px;font-size:16px" '
+    + 'onclick="window.__syncDriveReplaceAsk()">استبدال خزنة Drive ' + deviceDataBaLabel() + '</button></div>'
     + '</div></div>';
   const input = $('driveVaultPass');
   if (input) {
@@ -536,6 +668,103 @@ window.__syncDrivePasswordSubmit = async () => {
 window.__syncDrivePasswordCancel = () => {
   pendingDrivePassword = '';
   const host = $('modalHost'); if (host) host.innerHTML = '';
+};
+
+/* ---------- app19: replace the Drive vault with this device's data --
+ * Ahmed approved (2026-12-25): his phone data is complete and becomes
+ * the new Drive vault under the current unified password. The old
+ * ciphertext is first copied verbatim to a dated «قبل-الاستبدال» file
+ * (engine.replaceRemoteVault, verified before the original is
+ * touched); the other device's local data is never deleted — it asks
+ * for the new password once at its first sync and merges. */
+function showDriveReplaceConfirm() {
+  const host = $('modalHost');
+  if (!host) return;
+  host.innerHTML = '<div class="modal"><div class="box" style="min-width:min(520px,95vw);text-align:start">'
+    + '<b style="font-size:19px;color:#b00020">استبدال خزنة Drive ' + deviceDataBaLabel() + '؟</b>'
+    + '<div style="color:#345;font-size:15px;line-height:1.9;margin:8px 0">'
+    + deviceDataLabel() + ' هتبقى هي خزنة Drive الجديدة بكلمة سر البرنامج الحالية الموحدة، '
+    + 'والمزامنة هتشتغل بيها على طول.<br>'
+    + 'الخزنة القديمة هتتنسخ الأول نسخة احتياطية مؤرخة على Drive زي ما هي قبل أي استبدال، '
+    + 'فمفيش حاجة هتضيع.<br>'
+    + 'بيانات الجهاز التاني المحلية مش هتتمسح، وهو هيطلب كلمة السر الجديدة مرة واحدة '
+    + 'عند أول مزامنة ويدمج بياناته معاها.</div>'
+    + '<div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:10px">'
+    + '<button class="btn b-red" style="width:auto;padding:8px 22px;font-size:16px" '
+    + 'onclick="window.__syncDriveReplaceNow()">استبدال الآن</button>'
+    + '<button class="btn b-black" style="width:auto;padding:8px 22px;font-size:16px" '
+    + 'onclick="window.__syncDriveReplaceCancel()">إلغاء</button></div>'
+    + '</div></div>';
+}
+window.__syncDriveReplaceAsk = () => { showDriveReplaceConfirm(); };
+window.__syncDriveReplaceCancel = () => {
+  // Nothing was written; back to the password prompt so Ahmed can
+  // still type the Drive password instead.
+  showDrivePasswordPrompt('');
+};
+
+function showDriveReplaceDone(ok, text) {
+  const host = $('modalHost');
+  if (!host) return;
+  host.innerHTML = '<div class="modal"><div class="box" style="min-width:min(520px,95vw);text-align:start">'
+    + '<b style="font-size:19px;color:' + (ok ? '#0a7a2a' : '#b00020') + '">'
+    + (ok ? 'تم الاستبدال ✔' : 'الاستبدال ما تمش') + '</b>'
+    + '<div style="color:#345;font-size:15px;line-height:1.9;margin:8px 0">' + esc(text) + '</div>'
+    + '<div style="text-align:center;margin-top:10px">'
+    + '<button class="btn b-green" style="width:auto;padding:8px 26px;font-size:16px" '
+    + 'onclick="document.getElementById(\'modalHost\').innerHTML=\'\'">تمام</button></div>'
+    + '</div></div>';
+}
+
+window.__syncDriveReplaceNow = async () => {
+  if (syncing || signingIn) return;
+  if (!unlocked()) return;
+  if (!tokenValid()) {
+    // Needs a Drive session; sign in first (user gesture), then Ahmed
+    // taps مزامنة الآن and the prompt offers replacement again.
+    pendingDrivePassword = '';
+    await signIn();
+    return;
+  }
+  syncing = true;
+  lastSyncOutcome = '';
+  setStatus('syncing', 'جارٍ استبدال خزنة Drive ' + deviceDataBaLabel() + '…');
+  try {
+    const { engine, m } = await buildEngine('');
+    lastEngine = engine;
+    const result = await engine.replaceRemoteVault();
+    lastSyncResult = result;
+    const state = engine.exportState();
+    applyVaultToMem(m, state.vault, {
+      baseVersions: state.baseVersions,
+      lastSyncAt: state.lastSyncAt,
+    });
+    window.__vault.applySyncLists(m.cust_db_v1, m.cust_trash_v1);
+    await window.__vault.flush();
+    if (window.__vault.clearPendingRotation) {
+      try { await window.__vault.clearPendingRotation(); } catch (e) {}
+    }
+    pendingDrivePassword = '';
+    lastSyncOutcome = 'replaced';
+    autoAuthBlocked = false;
+    lastConflictSig = '';
+    setStatus('synced', state.lastSyncAt
+      ? 'آخر مزامنة ' + new Date(state.lastSyncAt).toLocaleTimeString('ar-EG')
+      : '');
+    showDriveReplaceDone(true,
+      'تم استبدال خزنة Drive ' + deviceDataBaLabel() + ' ✔ '
+      + 'كلمة السر بقت موحدة للبرنامج وخزنة Drive، والمزامنة شغالة بيها. '
+      + 'الكمبيوتر هيطلب كلمة السر الجديدة مرة واحدة عند أول مزامنة وبعدها يزامن عادي.');
+  } catch (e) {
+    lastSyncOutcome = 'error';
+    const msg = (e && e.message) || String(e);
+    setStatus('error', msg);
+    showDriveReplaceDone(false, msg);
+  } finally {
+    syncing = false;
+    render();
+    baselineDirtySig();
+  }
 };
 
 /* ---------- conflict resolution: Ahmed picks, never auto ---------- */

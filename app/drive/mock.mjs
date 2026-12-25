@@ -45,7 +45,9 @@ export class MockDriveAdapter {
   }
 
   async listFiles() {
-    return [...this.#files.values()].map(({ content, ...meta }) => ({ ...meta }));
+    return [...this.#files.values()].map(({ content, ...meta }) => ({
+      ...meta, size: content.length,
+    }));
   }
 
   async download(name) {
@@ -63,7 +65,7 @@ export class MockDriveAdapter {
       throw new RevisionConflictError();
     }
     const f = this.#write(name, content);
-    return { name: f.name, revision: f.revision };
+    return { id: f.id, name: f.name, revision: f.revision, size: content.length };
   }
 
   async deleteFile(name) {

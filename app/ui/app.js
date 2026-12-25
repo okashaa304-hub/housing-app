@@ -11,7 +11,19 @@
 const DB_KEY='cust_db_v1', AUTH_KEY='cust_auth_v4', FIXED_USER='ENG/ Ahmed Okasha';
 const FIELDS=['name','phone','ad','wa','city','reg','paid','cert','pass','email','reason','follow'];
 const TABLE_ORDER=['name','ad','city','follow','paid','cert','phone','wa','reg','pass','email'];
-const LEASE='استرداد';
+const SOCIAL7='إسكان اجتماعي 7 (2025)';
+const SOCIAL9='إسكان اجتماعي 9 (2027)';
+const SUB_READY='جاهزة التسليم'; /* social9 sub-choice, Ahmed 2026-12-25 */
+const SUB_THREE='تسليم 3 سنين';
+const SOCIAL9_READY=SOCIAL9+' — '+SUB_READY;
+const SOCIAL9_THREE=SOCIAL9+' — '+SUB_THREE;
+const GRIEV='التظلمات (9) (2027)';
+const RENT='الإيجار منتهي بالتملك (2026)';
+const RENT_OLD='إيجار منتهي بالتملك'; /* legacy ad value, still routes to sheet 2 */
+const ALT='السكن البديل (2025)';
+const MIDDLE='متوسط الدخل (2025)'; /* exact label, Ahmed 2026-12-25, after السكن البديل */
+const MASKAN6='مسكن 6 (2025)';
+const MASKAN='مسكن 7 (2026)'; /* exact label incl. parentheses, Ahmed 2026-12-25 */
 let curSheet=1;
 let currentId=null;
 let fileList=[];
@@ -25,6 +37,7 @@ let MK=null;           /* المفتاح الرئيسي الخام Uint8Array */
 let MKKEY=null;        /* CryptoKey */
 let VPASS='';          /* كلمة السر الحالية في الذاكرة بس */
 let VUNLOCKED=false;
+let SESSION_BIO=false; /* الجلسة دي اتفتحت بالبصمة فعلاً (فون بس) — app18 */
 const META_KEY='cust_meta_v2', WA_KEY='wa_cfg_v1';
 const load=k=>(k in MEM?MEM[k]:null);
 const save=(k,v)=>{MEM[k]=v;schedulePersist();PORT.dirty();};
@@ -116,13 +129,46 @@ const COLL=(()=>{try{return new Intl.Collator('ar',{sensitivity:'base',numeric:t
 const nameKey=s=>(s||'').toString().trim().replace(/[\u064B-\u0652\u0640]/g,'').replace(/[أإآٱ]/g,'ا').replace(/ى/g,'ي').replace(/ة/g,'ه').replace(/\s+/g,' ');
 const byName=(a,b)=>{const x=nameKey(a.name),y=nameKey(b.name);if(!x&&y)return 1;if(x&&!y)return -1;return COLL.compare(x,y)||(a.id-b.id);};
 const getDB=()=>(load(DB_KEY)||[]).sort(byName);
-const isLease=r=>false; /* شيت الاسترداد/الإيجار اتشال */
-const GRV='تظلمات';
-const NAMES={1:'اسكان اجتماعي',2:LEASE,3:'التظلمات'};
-const sheetOf=r=>isLease(r)?2:(nk(r&&r.ad).includes('تظلمات')?3:1);
+const GRV='تظلمات'; /* legacy ad value, still routes to sheet 3 */
+const NAMES={5:SOCIAL7,1:SOCIAL9,3:GRIEV,2:RENT,6:ALT,8:MIDDLE,7:MASKAN6,4:MASKAN};
+const SHEET_ORDER=[5,1,3,2,6,8,7,4]; /* Ahmed's exact visual order, RTL first = rightmost */
+const EXPORT_FILES={5:'eskan-7-2025',1:'eskan-9-2027',3:'tazallomat-9-2027',2:'rent-to-own-2026',6:'alt-housing-2025',8:'middle-income-2025',7:'maskan-6-2025',4:'maskan-7-2026'};
+/* Automatic routing by نوع الإعلان (Ahmed, 2026-12-25, eight sheets):
+   each exact sheet name routes to its sheet; legacy values keep working
+   (تظلمات -> 3, إيجار منتهي بالتملك -> 2, تسليم 3 سنين / جاهزة التسليم /
+   blank / anything else -> 1 = إسكان اجتماعي 9 (2027), the renamed
+   social sheet; legacy ad='استرداد' deliberately stays in sheet 1).
+   Existing ids are kept (1 social, 3 grievances, 2 rent, 4 maskan 7)
+   so no record moves on rename; new sheets are 5, 6, 7, 8 and start empty.
+   Classification is derived from data.ad only, so sync stays
+   backward-compatible: every sheet except grievances syncs as
+   sheet='main' with ad preserved (see sync/migrate.mjs sheetOfData);
+   an old device shows new-sheet clients under its social sheet
+   temporarily instead of rejecting the vault, and an updated device
+   reclassifies them here automatically. */
+const isRent=r=>[nk(RENT),nk(RENT_OLD)].includes(nk(r&&r.ad));
+const isMaskan=r=>nk(r&&r.ad)===nk(MASKAN);
+const social9SubOf=ad=>{const a=nk(ad);
+  if(a===nk(SUB_READY)||a===nk(SOCIAL9_READY))return SUB_READY;
+  if(a===nk(SUB_THREE)||a===nk(SOCIAL9_THREE))return SUB_THREE;
+  return '';};
+const isSocial9Ad=ad=>nk(ad)===nk(SOCIAL9)||!!social9SubOf(ad);
+const sheetOf=r=>{
+  const a=nk(r&&r.ad);
+  if(a===nk(SOCIAL7))return 5;
+  if(isSocial9Ad(r&&r.ad))return 1;
+  if(a===nk(GRIEV)||a.includes('تظلمات'))return 3;
+  if(isRent(r))return 2;
+  if(a===nk(ALT))return 6;
+  if(a===nk(MIDDLE))return 8;
+  if(a===nk(MASKAN6))return 7;
+  if(isMaskan(r))return 4;
+  return 1;
+};
 const dataList=()=>getDB().filter(r=>sheetOf(r)===curSheet);
-const GRV_COLS=['name','follow','paid','phone','wa','reg','pass','reason'];
-const cols=()=>curSheet===3?GRV_COLS:curSheet===2?TABLE_ORDER:TABLE_ORDER.filter(f=>f!=='email');
+/* All eight sheets share the social-housing columns exactly; email and
+   reason stay preserved inside the record but are not shown as columns. */
+const cols=()=>TABLE_ORDER.filter(f=>f!=='email');
 const sheetName=()=>NAMES[curSheet]||NAMES[1];
 const norm=s=>(s||'').toString().trim().replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d)).toLowerCase();
 const esc=s=>(s||'').toString().replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -233,6 +279,10 @@ function legacyPlainData(){
   return found?{ls:ls,files:null}:null;
 }
 async function login(){
+  /* biometric.js sets this only right before calling login() after a
+     real fingerprint unlock; consume it even on the busy path so a
+     manual password login can never inherit it. */
+  const viaBio=!!window.__bioPendingUnlock; window.__bioPendingUnlock=false;
   if(loginBusy||VUNLOCKED)return;
   const pass=normPass($('lPass').value);
   if(!pass){$('lMsg').textContent='اكتب كلمة السر';return;}
@@ -241,12 +291,13 @@ async function login(){
   try{
     await PORT.ready;
     const source=await tryUnlock(pass);
-    VPASS=pass;
+    VPASS=pass; SESSION_BIO=viaBio;
     await afterUnlock(source);
     $('lMsg').textContent=''; $('lPass').value='';
     $('loginScreen').classList.add('hidden');
-    showEntry(); musicStart(); armAutoLock();
+    showEntry(); musicStart(); armAutoLock(); try{if(window.__bioAfterLogin)window.__bioAfterLogin();}catch(e){}
   }catch(e){
+    SESSION_BIO=false;
     if(e&&e.message==='newpass') $('lMsg').textContent='دي أول مرة: اختار كلمة سر 8 حروف أو أرقام على الأقل واكتبها للدخول';
     else if(e&&e.message==='vault-newer'){
       $('lMsg').innerHTML='كلمة السر دي فتحت نسخة الملف القديمة، بس على الجهاز بيانات أحدث بكلمة سر مختلفة.<br>'
@@ -261,7 +312,8 @@ async function loginEmbeddedAnyway(){
   $('lPass').value=p.pass; await login();
 }
 function lockNow(){
-  MEM={}; MK=null; MKKEY=null; VPASS=''; VUNLOCKED=false;
+  MEM={}; MK=null; MKKEY=null; VPASS=''; VUNLOCKED=false; SESSION_BIO=false;
+  window.__bioPendingUnlock=false;
   try{window.waCfg=null;}catch(e){}
   fileList=[]; currentId=null;
   ['entryScreen','dataScreen'].forEach(i=>$(i).classList.add('hidden'));
@@ -279,43 +331,217 @@ function armAutoLock(){
   ['pointerdown','keydown','touchstart'].forEach(n=>document.addEventListener(n,reset,{passive:true}));
   reset();
 }
+/* app18 (Ahmed forgot the password, opens by fingerprint): a session
+   that was really unlocked by fingerprint on the phone may change the
+   password without typing the current one, after a fresh fingerprint
+   confirmation at change time. Password sessions and browser/computer
+   keep the exact old dialog (current password required). The current
+   password is never shown or logged anywhere. */
+const bioChangeMode=()=>SESSION_BIO
+  && typeof window.__bioConfirmForPasswordChange==='function';
 function changeLogin(){
+  const bio=bioChangeMode();
   $('modalHost').innerHTML='<div class="modal"><div class="box" style="min-width:min(440px,92vw)">'
    +'<b style="font-size:18px;color:var(--navy)">تغيير كلمة السر</b>'
-   +'<div style="color:#456;font-size:13.5px;line-height:1.8;margin:8px 0">كلمة السر الجديدة هي اللي هتشفّر البيانات. <b>لو نسيتها البيانات مش هتتفتح</b>، فاكتبها في مكان آمن.</div>'
-   +'<label>كلمة السر الحالية</label><input id="chOld" type="password" autocomplete="current-password" style="width:100%;height:42px;margin:6px 0;border:1px solid var(--line);border-radius:8px;padding:0 10px;font-size:16px;font-family:inherit">'
+   +(bio
+     ? '<div style="color:#456;font-size:13.5px;line-height:1.8;margin:8px 0">انت فاتح البرنامج بالبصمة، فمش محتاج تكتب كلمة السر الحالية. اكتب كلمة سر جديدة مرتين، وهيطلب بصمتك للتأكيد قبل التغيير ومرة كمان لحفظ الجديدة خلف البصمة. <b>لو نسيت الجديدة البيانات مش هتتفتح</b>، فاكتبها في مكان آمن.</div>'
+     : '<div style="color:#456;font-size:13.5px;line-height:1.8;margin:8px 0">كلمة السر الجديدة هي اللي هتشفّر البيانات. <b>لو نسيتها البيانات مش هتتفتح</b>، فاكتبها في مكان آمن.</div>'
+       +'<label>كلمة السر الحالية</label><input id="chOld" type="password" autocomplete="current-password" style="width:100%;height:42px;margin:6px 0;border:1px solid var(--line);border-radius:8px;padding:0 10px;font-size:16px;font-family:inherit">')
    +'<label>كلمة السر الجديدة (8 على الأقل)</label><input id="chNew" type="password" autocomplete="new-password" style="width:100%;height:42px;margin:6px 0;border:1px solid var(--line);border-radius:8px;padding:0 10px;font-size:16px;font-family:inherit">'
    +'<label>تأكيد كلمة السر الجديدة</label><input id="chNew2" type="password" autocomplete="new-password" style="width:100%;height:42px;margin:6px 0;border:1px solid var(--line);border-radius:8px;padding:0 10px;font-size:16px;font-family:inherit">'
    +'<div id="chMsg" style="color:#c20000;font-weight:700;min-height:22px"></div>'
-   +'<div style="display:flex;gap:8px;justify-content:center"><button class="btn b-green" style="width:auto;font-size:16px;padding:8px 24px" onclick="doChangeLogin()">تغيير</button>'
+   +'<div style="display:flex;gap:8px;justify-content:center"><button class="btn b-green" id="chOk" style="width:auto;font-size:16px;padding:8px 24px" onclick="doChangeLogin()">'+(bio?'تغيير بالبصمة':'تغيير')+'</button>'
    +'<button class="btn b-black" style="width:auto;font-size:16px;padding:8px 24px" onclick="closeModal()">إلغاء</button></div></div></div>';
-  $('chOld').focus();
+  $(bio?'chNew':'chOld').focus();
+}
+/* The Drive vault is still encrypted with the OLD password after a
+   change. Keep that old password only as ciphertext under the master
+   key inside the local vault (itself encrypted with the new password)
+   until a sync re-encrypts the Drive vault with the new one; then it
+   is deleted. Anyone who can unlock this vault already has the data,
+   so this adds no new exposure. Never logged, never shown. */
+async function stashPendingRotation(oldPass){
+  const m=Object.assign({},MEM[META_KEY]||{});
+  if(m.pendingDriveRotation)return; /* keep the original Drive password */
+  m.pendingDriveRotation=await aesEnc(MKKEY,te.encode(oldPass));
+  MEM[META_KEY]=m;
+}
+let changeBusy=false;
+async function applyPasswordChange(n1,bioMode){
+  try{await stashPendingRotation(VPASS);}catch(e){}
+  VPASS=n1; await flushPersist(); PORT.dirty(); closeModal();
+  let bioOk=null;
+  try{if(window.__bioAfterPasswordChange)bioOk=await window.__bioAfterPasswordChange();}catch(e){}
+  let syncRes=null;
+  try{if(window.__syncAfterPasswordChange)syncRes=await window.__syncAfterPasswordChange();}catch(e){}
+  if(!bioMode){
+    msg('تم تغيير كلمة السر ✔ — البيانات اتشفّرت بالكلمة الجديدة على الجهاز','ok');
+    return;
+  }
+  let text='تم تغيير كلمة السر ✔\nافتح بعد كده بكلمة السر الجديدة'
+    +(bioOk===false
+      ? '. الفتح بالبصمة ما اتحفظش بالجديدة فاتلغى للأمان — فعّله تاني من «تفعيل الفتح بالبصمة» وانت فاتح بالجديدة.'
+      : '، والبصمة هتفتح بيها برضه.')
+    +'\nالكمبيوتر هيطلب «كلمة سر خزنة Drive» الجديدة مرة واحدة عند أول مزامنة.';
+  const outcome=syncRes&&syncRes.outcome;
+  if(['synced','created','conflict'].includes(outcome))
+    text+='\nوالمزامنة تمت دلوقتي وخزنة Drive بقت مشفرة بالجديدة ✔';
+  else if(outcome==='wrong-password')
+    text+='\nبس المزامنة ما كملتش: خزنة Drive مش بتتفتح لا بالجديدة ولا باللي كانت على الفون، فبيانات الفون زي ما هي والمزامنة واقفة لحد ما خزنة Drive تتفتح. ابعت صورة الشاشة لسند.';
+  else
+    text+='\nالتغيير تم على الفون، والمزامنة هتتم عند عودة النت أو تسجيل دخول Drive، وساعتها خزنة Drive هتتشفر بالجديدة.';
+  alert(text);
 }
 async function doChangeLogin(){
-  const oldP=normPass($('chOld').value), n1=normPass($('chNew').value), n2=normPass($('chNew2').value);
-  if(oldP!==VPASS){$('chMsg').textContent='كلمة السر الحالية غير صحيحة';return;}
+  if(changeBusy)return;
+  const bio=bioChangeMode();
+  const n1=normPass($('chNew').value), n2=normPass($('chNew2').value);
+  if(!bio&&normPass($('chOld').value)!==VPASS){$('chMsg').textContent='كلمة السر الحالية غير صحيحة';return;}
   if(n1.length<8){$('chMsg').textContent='كلمة السر الجديدة لازم 8 حروف أو أرقام على الأقل';return;}
   if(n1!==n2){$('chMsg').textContent='التأكيد مش مطابق لكلمة السر الجديدة';return;}
-  VPASS=n1; await flushPersist(); PORT.dirty(); closeModal();
-  msg('تم تغيير كلمة السر ✔ — البيانات اتشفّرت بالكلمة الجديدة على الجهاز','ok');
+  changeBusy=true;
+  try{
+    if(bio){
+      $('chMsg').style.color='#345';
+      $('chMsg').textContent='حط صباعك على البصمة للتأكيد…';
+      const ok=await window.__bioConfirmForPasswordChange().catch(()=>false);
+      if(!ok){
+        $('chMsg').style.color='#c20000';
+        $('chMsg').textContent='البصمة ما اتأكدتش — كلمة السر ما اتغيرتش خالص. حاول تاني.';
+        return;
+      }
+    }
+    await applyPasswordChange(n1,bio);
+  }finally{changeBusy=false;}
 }
+/* app20 (Ahmed: «محتاج خانه تكون علامه الترس خارجيه ع مربع البصمه
+   ادوس عليها اغير الباسورد بتاع البرنامج و باسورد drive»): change
+   the unified password from the mobile login screen gear, without
+   entering the program. Security: the current password must actually
+   decrypt the local vault first — wrong current changes nothing.
+   On success the new password is saved behind the fingerprint (so
+   fingerprint unlock works again), one silent sync rotates the
+   Drive vault if it opens with current/previous, and the app locks
+   back to the login screen. A Drive vault under a different
+   password is NEVER auto-replaced from here: Ahmed enters with the
+   new password and the app19 replacement dialog appears after login. */
+function changeLoginFromGear(){
+  if(VUNLOCKED)return;
+  $('modalHost').innerHTML='<div class="modal"><div class="box" style="min-width:min(440px,92vw)">'
+   +'<b style="font-size:18px;color:var(--navy)">تغيير كلمة السر</b>'
+   +'<div style="color:#456;font-size:13.5px;line-height:1.8;margin:8px 0">كلمة السر واحدة وموحدة للبرنامج وخزنة Drive بتاعة المزامنة. اكتب كلمة السر الحالية الأول للتأكد، وبعدها الجديدة مرتين. بعد التغيير هيطلب بصمتك لحفظ الجديدة خلف البصمة عشان الفتح بالبصمة يرجع يشتغل. <b>لو نسيت الجديدة البيانات مش هتتفتح</b>، فاكتبها في مكان آمن.</div>'
+   +'<label>كلمة السر الحالية</label><input id="grOld" type="password" autocomplete="current-password" style="width:100%;height:42px;margin:6px 0;border:1px solid var(--line);border-radius:8px;padding:0 10px;font-size:16px;font-family:inherit">'
+   +'<label>كلمة السر الجديدة (8 على الأقل)</label><input id="grNew" type="password" autocomplete="new-password" style="width:100%;height:42px;margin:6px 0;border:1px solid var(--line);border-radius:8px;padding:0 10px;font-size:16px;font-family:inherit">'
+   +'<label>تأكيد كلمة السر الجديدة</label><input id="grNew2" type="password" autocomplete="new-password" style="width:100%;height:42px;margin:6px 0;border:1px solid var(--line);border-radius:8px;padding:0 10px;font-size:16px;font-family:inherit">'
+   +'<div id="grMsg" style="color:#c20000;font-weight:700;min-height:22px"></div>'
+   +'<div style="display:flex;gap:8px;justify-content:center"><button class="btn b-green" id="grOk" style="width:auto;font-size:16px;padding:8px 24px" onclick="doGearChangeLogin()">تغيير كلمة السر</button>'
+   +'<button class="btn b-black" style="width:auto;font-size:16px;padding:8px 24px" onclick="closeModal()">إلغاء</button></div></div></div>';
+  $('grOld').focus();
+}
+let gearBusy=false;
+async function doGearChangeLogin(){
+  if(gearBusy||VUNLOCKED)return;
+  const oldP=normPass($('grOld').value);
+  const n1=normPass($('grNew').value), n2=normPass($('grNew2').value);
+  const fail=t=>{$('grMsg').style.color='#c20000';$('grMsg').textContent=t;};
+  if(!oldP){fail('اكتب كلمة السر الحالية الأول');return;}
+  if(n1.length<8){fail('كلمة السر الجديدة لازم 8 حروف أو أرقام على الأقل');return;}
+  if(n1!==n2){fail('التأكيد مش مطابق لكلمة السر الجديدة');return;}
+  /* Never let tryUnlock create a fresh empty vault from the gear:
+     there must be an existing vault/embedded/legacy data to prove
+     the current password against. */
+  let hasVault=false;
+  try{const v=JSON.parse(NSLS.getItem('vault_v2')||'null');hasVault=!!(v&&v.enc);}catch(e){}
+  if(!hasVault&&!(window.__EMB&&window.__EMB.enc)&&!legacyPlainData()){
+    fail('مفيش خزنة بيانات على الجهاز ده لسه — ادخل بكلمة سر جديدة من شاشة الفتح الأول');return;
+  }
+  gearBusy=true;
+  try{
+    $('grMsg').style.color='#345';
+    $('grMsg').textContent='جاري التأكد من كلمة السر الحالية…';
+    let source;
+    try{
+      source=await tryUnlock(oldP); /* actually decrypts the vault */
+    }catch(e){
+      MEM={};MK=null;MKKEY=null;
+      fail('كلمة السر الحالية غير صحيحة — كلمة السر ما اتغيرتش خالص');
+      return;
+    }
+    if(source==='fresh'){
+      MEM={};MK=null;MKKEY=null;
+      fail('مفيش خزنة بيانات على الجهاز ده لسه — ادخل بكلمة سر جديدة من شاشة الفتح الأول');
+      return;
+    }
+    VPASS=oldP; SESSION_BIO=false; VUNLOCKED=true;
+    try{await stashPendingRotation(oldP);}catch(e){}
+    VPASS=n1; await flushPersist(); PORT.dirty();
+    closeModal();
+    /* Save the new password behind the fingerprint right away so
+       fingerprint unlock works again (the app18 re-save cancel is
+       what killed it). Cancel = explicit message + stale wrapped
+       copy cleared, new password itself stays valid. */
+    let bioOk=null;
+    try{
+      if(window.__bioEnableWithCurrentPassword)
+        bioOk=await window.__bioEnableWithCurrentPassword();
+    }catch(e){bioOk=false;}
+    if(bioOk===false&&window.__bioDisableNow){
+      try{await window.__bioDisableNow();}catch(e){}
+    }
+    let syncRes=null;
+    try{
+      if(window.__syncAfterPasswordChange){
+        window.__gearPasswordChangeSync=true;
+        syncRes=await window.__syncAfterPasswordChange();
+      }
+    }catch(e){}finally{window.__gearPasswordChangeSync=false;}
+    const outcome=syncRes&&syncRes.outcome;
+    lockNow(); /* back to the login screen; he enters with the new one */
+    try{if(window.__bioRefreshStatus)window.__bioRefreshStatus();}catch(e){}
+    let text='تم تغيير كلمة السر ✔\nكلمة السر بقت موحدة للبرنامج وخزنة Drive، وافتح بعد كده بالجديدة';
+    text+=(bioOk===true)
+      ? '، والبصمة اتحفظت بالجديدة فالفتح بالبصمة رجع يشتغل ✔'
+      : '. بس حفظ الجديدة خلف البصمة ما كملش، فالفتح بالبصمة لسه مش مفعّل — ادخل بكلمة السر الجديدة وفعّله من «تفعيل الفتح بالبصمة» جوه البرنامج.';
+    if(['synced','created','conflict'].includes(outcome))
+      text+='\nوالمزامنة تمت دلوقتي وخزنة Drive بقت مشفرة بالجديدة ✔';
+    else if(outcome==='wrong-password')
+      text+='\nبس خزنة Drive القديمة مشفرة بكلمة سر مختلفة، فالمزامنة لسه واقفة. ادخل بكلمة السر الجديدة ودوس «مزامنة الآن» وهيظهر لك حوار استبدال خزنة Drive ببيانات الفون.';
+    else
+      text+='\nالمزامنة هتتم عند عودة النت أو تسجيل دخول Drive، وساعتها خزنة Drive هتتشفر بالجديدة. الكمبيوتر هيطلب «كلمة سر خزنة Drive» الجديدة مرة واحدة عند أول مزامنة.';
+    alert(text);
+  }finally{gearBusy=false;}
+}
+window.changeLoginFromGear=changeLoginFromGear;
+window.doGearChangeLogin=doGearChangeLogin;
 document.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.target.closest('#cpBox,#cpLink')&&!$('loginScreen').classList.contains('hidden'))login();});
 
 /* ---------- أدوات ---------- */
 function $(id){return document.getElementById(id)}
 function msg(t,c){const m=$('eMsg');m.textContent=t;m.className='msg '+(c||'');}
-function getForm(){const o={};FIELDS.forEach(f=>o[f]=$('f_'+f).value.trim());const iso=followToISO(o.follow);o.follow=(iso===null?'__INVALID__':iso);if(sheetOf(o)!==3)o.reason='';return o;}
+let social9Sub='';
+function renderSocial9Sub(){const w=$('social9SubWrap');if(!w)return;
+  w.style.display=($('f_ad').value===SOCIAL9)?'flex':'none';
+  w.querySelectorAll('[data-sub]').forEach(b=>{const on=b.dataset.sub===social9Sub;
+    b.classList.toggle('on',on);b.setAttribute('aria-pressed',on?'true':'false');});}
+function pickSocial9Sub(v){social9Sub=(v===SUB_READY||v===SUB_THREE)?v:'';renderSocial9Sub();}
+function onAdChange(){toggleEmail();if($('f_ad').value!==SOCIAL9)social9Sub='';renderSocial9Sub();}
+function getForm(){const o={};FIELDS.forEach(f=>o[f]=$('f_'+f).value.trim());
+  if(o.ad===SOCIAL9&&social9Sub)o.ad=SOCIAL9+' — '+social9Sub;
+  const iso=followToISO(o.follow);o.follow=(iso===null?'__INVALID__':iso);return o;}
 function setForm(r){
   ['f_ad','f_city'].forEach(fid=>{
     const sel=$(fid), key=fid.slice(2);
     sel.querySelectorAll('option[data-tmp]').forEach(o=>o.remove());
-    if(r&&r[key]&&![...sel.options].some(o=>o.value===r[key])){const o=document.createElement('option');o.value=o.textContent=r[key];o.dataset.tmp=1;sel.appendChild(o);}
+    if(r&&r[key]&&!(key==='ad'&&isSocial9Ad(r[key]))&&![...sel.options].some(o=>o.value===r[key])){const o=document.createElement('option');o.value=o.textContent=r[key];o.dataset.tmp=1;sel.appendChild(o);}
   });
   FIELDS.forEach(f=>$('f_'+f).value=r?r[f]||'':'');
+  /* composite/legacy social9 values open as SOCIAL9 + the matching sub-box */
+  social9Sub=social9SubOf(r?r.ad:'');
+  if(r&&isSocial9Ad(r.ad))$('f_ad').value=SOCIAL9;
   $('f_follow').value=r?fmtDate(r.follow||''):'';$('f_follow').classList.remove('invalid');syncFollowNative();
-  toggleEmail();
+  toggleEmail();renderSocial9Sub();
 }
-function toggleEmail(){$('fEmailWrap').style.display=$('f_ad').value===LEASE?'':'none';$('fReasonWrap').style.display=$('f_ad').value===GRV?'':'none';}
+function toggleEmail(){$('fEmailWrap').style.display='none';$('fReasonWrap').style.display='none';} /* unified fields: email/reason preserved in record, not shown */
 function resetForm(){setForm(null);currentId=null;fileList=[];updateFileBox();}
 
 /* ---------- الشاشات ---------- */
@@ -376,6 +602,7 @@ function initDuplicateWarnings(){
 }
 initDuplicateWarnings();
 function validateRecord(r,selfId){
+  if(r.ad===SOCIAL9) return 'اختار «جاهزة التسليم» أو «تسليم 3 سنين» لإسكان اجتماعي 9 (2027) قبل الحفظ';
   if(r.follow==='__INVALID__') return 'تاريخ المتابعة مش صحيح — اكتبه بصيغة DD/MM/YYYY زي 22/12/2026 أو سيبه فاضي';
   r.phone=normPhone(r.phone); r.wa=normPhone(r.wa);
   if(!r.name&&!r.phone) return 'اكتب اسم العميل أو رقم الهاتف على الأقل';
@@ -481,13 +708,13 @@ function clearCustomer(){
     if(res.length>1){msg('يوجد أكثر من عميل — اضغط بحث واختار العميل المطلوب أولاً','err');return;}
     target=res[0];
   }
-  if(!confirm('هل تريد مسح بيانات العميل "'+target.name+'"؟\nتقدر ترجعه من زر "استرداد الحذف" في شاشة اسكان اجتماعي.')) return;
+  if(!confirm('هل تريد مسح بيانات العميل "'+target.name+'"؟\nتقدر ترجعه من زر "استرداد الحذف" في شاشة بيانات العملاء.')) return;
   trashRows([target]);
   save(DB_KEY,getDB().filter(x=>x.id!==target.id));
   resetForm(); msg('تم مسح بيانات العميل','ok');
 }
 
-/* ---------- جدول اسكان اجتماعي / استرداد ---------- */
+/* ---------- جدول الشيتات الثمانية ---------- */
 function paidNum(v){
   const t=(v||'').toString().replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[٬،,]/g,'').replace('٫','.');
   const m=t.match(/\d+(\.\d+)?/);
@@ -496,8 +723,9 @@ function paidNum(v){
 function setSheet(n){curSheet=n;$('dFilter').value='';renderTable();}
 function renderTable(){
   const q=norm($('dFilter').value);
-  const all=getDB(), cnt={1:0,2:0,3:0}; all.forEach(r=>cnt[sheetOf(r)]++);
-  [1,3].forEach(i=>{$('tab'+i).textContent=NAMES[i]+' ('+cnt[i]+')'; $('tab'+i).classList.toggle('on',curSheet===i);});
+  const all=getDB(), cnt={}; SHEET_ORDER.forEach(i=>cnt[i]=0); all.forEach(r=>cnt[sheetOf(r)]++);
+  SHEET_ORDER.forEach(i=>{const el=$('tab'+i); if(!el)return; el.textContent=NAMES[i]+' ('+cnt[i]+')'; el.classList.toggle('on',curSheet===i);});
+  const activeTab=$('tab'+curSheet); if(activeTab&&activeTab.scrollIntoView)activeTab.scrollIntoView({block:'nearest',inline:'nearest'});
   const cs=cols(), fileCol=true;
   $('theadRow').innerHTML='<th>م</th>'+cs.map(f=>'<th>'+COL_LBL[f]+'</th>').join('')+(fileCol?'<th>الملف</th>':'');
   const list=dataList().filter(r=>matchRecord(r,$('dFilter').value));
@@ -511,9 +739,9 @@ function renderTable(){
   $('tfoot').innerHTML='<tr><td colspan="'+(1+pi)+'">الإجمالي</td><td>'+totTxt+'</td>'+(ci>=0?'<td>'+certTxt+'</td>':'')+(rest>0?'<td colspan="'+rest+'"></td>':'')+'</tr>';
   const tc=getTrash().length, rb=$('btnRestore');
   rb.textContent=tc?'استرداد الحذف ('+tc+')':'استرداد الحذف'; rb.style.opacity=tc?1:.55;
-  $('bookBar').style.display=curSheet===3?'none':''; if(curSheet!==3) refreshBookBox();
+  $('bookBar').style.display=''; refreshBookBox();
   refreshSiteBox();
-  $('dCount').textContent=sheetName()+' — عدد العملاء: '+list.length+'  —  إجمالي الدفع: '+totTxt+(curSheet===3?'':'  —  إجمالي الشهادة: '+certTxt);
+  $('dCount').textContent=sheetName()+' — عدد العملاء: '+list.length+'  —  إجمالي الدفع: '+totTxt+'  —  إجمالي الشهادة: '+certTxt;
 }
 function openFromTable(id){const r=getDB().find(x=>x.id===id);showEntry();if(r)loadRecord(r);}
 
@@ -535,9 +763,9 @@ function deleteAll(){
 function restoreDeleted(){
   const t=getTrash();
   if(!t.length){alert('لا يوجد شيء لاسترداده');return;}
-  const th='<th style="padding:7px">استرداد</th><th style="padding:7px">م</th>'+TABLE_ORDER.map(f=>'<th style="padding:7px;white-space:nowrap">'+COL_LBL[f]+'</th>').join('');
+  const th='<th style="padding:7px">استرداد</th><th style="padding:7px">م</th>'+cols().map(f=>'<th style="padding:7px;white-space:nowrap">'+COL_LBL[f]+'</th>').join('');
   const body=t.map((r,i)=>'<tr style="cursor:pointer" onclick="rsRow(event,this)"><td><input type="checkbox" class="rscb" value="'+r.id+'" onchange="rsCount()" style="width:20px;height:20px;cursor:pointer"></td><td>'+(i+1)+'</td>'+
-    TABLE_ORDER.map(f=>'<td style="white-space:nowrap'+(f==='name'?';text-align:right;padding-right:14px;font-weight:700':'')+'">'+(f==='pass'?(r[f]?'••••••':''):esc(cellVal(r,f)))+'</td>').join('')+'</tr>').join('');
+    cols().map(f=>'<td style="white-space:nowrap'+(f==='name'?';text-align:right;padding-right:14px;font-weight:700':'')+'">'+(f==='pass'?(r[f]?'••••••':''):esc(cellVal(r,f)))+'</td>').join('')+'</tr>').join('');
   $('modalHost').innerHTML='<div class="modal" onclick="if(event.target===this)closeModal()"><div class="box" style="min-width:min(940px,95vw)">'+
     '<b style="font-size:18px">استرداد المحذوفات ('+t.length+')</b>'+
     '<div style="margin:6px 0;color:#456;font-size:14px">علّم على العملاء اللي عايز ترجعهم بس (أو اضغط على الصف).</div>'+
@@ -686,7 +914,7 @@ function exportCSV(withPass){
   const head=cs.map(f=>COL_LBL[f]);
   const rows=dataList().map(r=>cs.map(f=>{let v=String(cellVal(r,f)||'');if(/^[=+\-@\t\r]/.test(v))v="'"+v;return '"'+v.replace(/"/g,'""')+'"';}).join(','));
   const blob=new Blob(['\ufeff'+head.join(',')+'\n'+rows.join('\n')],{type:'text/csv;charset=utf-8'});
-  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=(curSheet===3?'tazallomat':curSheet===2?'esterdad':'customers')+'.csv';a.click();
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=(EXPORT_FILES[curSheet]||'customers')+'.csv';a.click();
 }
 
 /* ---------- تصدير Word ---------- */
@@ -703,7 +931,7 @@ function exportWord(withPass){
     '<table><thead><tr>'+th+'</tr></thead><tbody>'+body+foot+'</tbody></table></body></html>';
   const blob=new Blob(['\ufeff'+html],{type:'application/msword;charset=utf-8'});
   const a=document.createElement('a');a.href=URL.createObjectURL(blob);
-  a.download=(curSheet===3?'tazallomat':curSheet===2?'esterdad':'customers')+'.doc';a.click();
+  a.download=(EXPORT_FILES[curSheet]||'customers')+'.doc';a.click();
 }
 
 /* ---------- عناوين الأعمدة ---------- */
@@ -851,29 +1079,53 @@ function importRows(rows){
   }
 
   const db=getDB(); const base=Date.now(); let added=0, skipped=0;
-  const seenPhone=new Set(db.map(x=>normPhone(x.phone)).filter(Boolean));
-  const seenReg=new Set(db.map(x=>String(x.reg||'').trim()).filter(Boolean));
+  /* Duplicate-skip is scoped per target sheet, like the duplicate
+     warning: the same phone/reg may exist in a different sheet. */
+  const seenBySheet={};
+  const seenFor=sh=>{
+    if(!seenBySheet[sh]){
+      const rows=db.filter(x=>sheetOf(x)===sh);
+      seenBySheet[sh]={
+        phone:new Set(rows.map(x=>normPhone(x.phone)).filter(Boolean)),
+        reg:new Set(rows.map(x=>String(x.reg||'').trim()).filter(Boolean)),
+      };
+    }
+    return seenBySheet[sh];
+  };
   const prepared=[];
   data.forEach(r=>{
     const o={};
     FIELDS.forEach(k=>{const i=map[k]; o[k]=i===undefined?'':String(r[i]==null?'':r[i]).trim();});
     ['phone','wa'].forEach(k=>{ o[k]=normPhone(o[k]); });
     o.follow=parseDate(o.follow);
-    /* الصفوف المستوردة تروح الشيت المفتوح دلوقتي */
-    if(curSheet===3){ o.ad=GRV; o.email=''; }
-    else if(curSheet===2) o.ad=LEASE;
-    else { if(sheetOf(o)!==1) o.ad=''; o.email=''; }
-    if(curSheet!==3) o.reason='';
+    /* التوجيه التلقائي حسب نوع الإعلان: قيمة مصنّفة صريحة (أي اسم من
+       أسماء الشيتات الثمانية أو قيمة قديمة معروفة) تروح شيتها مهما كان
+       الشيت المفتوح، والفاضي أو غير المصنّف ياخد نوع إعلان الشيت
+       المفتوح دلوقتي. الإيميل والسبب بيتحفظوا في السجل دايماً ولو
+       مش ظاهرين كأعمدة. */
+    const adNorm=nk(o.ad);
+    const classified=[SOCIAL7,SOCIAL9,GRIEV,RENT,RENT_OLD,ALT,MIDDLE,MASKAN6,MASKAN,GRV]
+      .some(v=>nk(v)===adNorm)||adNorm.includes('تظلمات')||!!social9SubOf(o.ad);
+    if(classified){
+      const target=sheetOf(o);
+      if(target===2) o.ad=RENT;       /* normalize legacy rent label */
+      else if(target===3) o.ad=GRIEV; /* normalize legacy grievance label */
+      else if(target!==1) o.ad=NAMES[target];
+      /* sheet 1 keeps legacy + composite social9 values as-is */
+    } else {
+      o.ad=NAMES[curSheet];
+    }
     if(!o.name&&!o.phone){skipped++;return;}
-    if((o.phone&&seenPhone.has(o.phone))||(o.reg&&seenReg.has(o.reg.trim()))){skipped++;return;}
-    if(o.phone)seenPhone.add(o.phone); if(o.reg)seenReg.add(o.reg.trim());
+    const seen=seenFor(sheetOf(o));
+    if((o.phone&&seen.phone.has(o.phone))||(o.reg&&seen.reg.has(o.reg.trim()))){skipped++;return;}
+    if(o.phone)seen.phone.add(o.phone); if(o.reg)seen.reg.add(o.reg.trim());
     prepared.push(o);
   });
   if(!prepared.length){alert('مفيش صفوف جديدة للاستيراد'+(skipped?' — تم تخطي '+skipped+' صف مكرر أو فاضي':''));return;}
-  if(!confirm('سيتم إضافة '+prepared.length+' عميل جديد إلى شيت "'+sheetName()+'" فقط'+(skipped?'\nوتم تخطي '+skipped+' صف مكرر أو فاضي':'')+'.\nباقي الشيتات والبيانات الموجودة مش هتتأثر. متابعة؟')) return;
+  if(!confirm('سيتم إضافة '+prepared.length+' عميل جديد، وكل عميل هيروح الشيت بتاع نوع الإعلان بتاعه تلقائياً (واللي من غير نوع إعلان مصنّف هيروح شيت "'+sheetName()+'" المفتوح)'+(skipped?'\nوتم تخطي '+skipped+' صف مكرر أو فاضي':'')+'.\nالبيانات الموجودة مش هتتأثر. متابعة؟')) return;
   prepared.forEach(o=>{o.id=base+added; o.fcount=0; db.push(o); added++;});
   save(DB_KEY,db); renderTable();
-  alert('تم استيراد '+added+' عميل إلى شيت "'+sheetName()+'"'+(skipped?'\nوتم تخطي '+skipped+' صف مكرر أو فاضي':''));
+  alert('تم استيراد '+added+' عميل، واتوزعوا تلقائياً على الشيتات حسب نوع الإعلان'+(skipped?'\nوتم تخطي '+skipped+' صف مكرر أو فاضي':''));
 }
 
 /* ---------- استرداد Word (استيراد جدول من ملف Word) ---------- */
@@ -1111,13 +1363,13 @@ async function doRecovery(){
     MKKEY=await crypto.subtle.importKey('raw',MK,{name:'AES-GCM'},false,['encrypt','decrypt']);
     if(p.from==='embedded') await importPlainFiles((p.plain&&p.plain.files)||[]);
     if(p.rec) NSLS.setItem('rec_wrap_v1',JSON.stringify(p.rec));
-    VPASS=n1;
+    VPASS=n1; SESSION_BIO=false;
     closeModal();
     await afterUnlock('recovery');
     PORT.dirty();
     $('lMsg').textContent=''; $('lPass').value='';
     $('loginScreen').classList.add('hidden');
-    showEntry(); musicStart(); armAutoLock();
+    showEntry(); musicStart(); armAutoLock(); try{if(window.__bioAfterLogin)window.__bioAfterLogin();}catch(e){}
     alert('تم عمل كلمة سر جديدة ✔ والبيانات اتشفّرت بيها على الجهاز.');
   }catch(e){$('rvMsg').textContent='تعذّر إتمام الاسترداد: '+((e&&e.message)||e);}
 }
@@ -1144,8 +1396,10 @@ window.__vault={
     try{const v=JSON.parse(NSLS.getItem('vault_v2')||'null');if(v&&v.rec)rec=v.rec;}catch(e){}
     if(!rec){try{rec=JSON.parse(NSLS.getItem('rec_wrap_v1')||'null');}catch(e){}}
     const cleanOpts=Object.assign({},opts);const override=cleanOpts.passwordOverride;delete cleanOpts.passwordOverride;
+    const previous=cleanOpts.previousPassword;delete cleanOpts.previousPassword;
     return new SyncEngine(Object.assign({},cleanOpts,{
       drive:drive,password:override||VPASS,masterKeyRaw:MK,
+      previousPassword:previous||undefined,
       envelopeExtra:rec?{rec:rec}:undefined
     }));
   },
@@ -1155,6 +1409,21 @@ window.__vault={
   adoptDrivePassword:async(pass)=>{
     if(!pass||pass===VPASS)return false;
     VPASS=pass;await flushPersist();PORT.dirty();return true;
+  },
+  /* app18 password rotation: old Drive-vault password, ciphertext
+     under the master key, only until the Drive vault is re-encrypted
+     with the current password (see stashPendingRotation). */
+  hasPendingRotation:()=>!!(MEM[META_KEY]||{}).pendingDriveRotation,
+  pendingRotationPassword:async()=>{
+    const p=(MEM[META_KEY]||{}).pendingDriveRotation;
+    if(!p||!MKKEY)return null;
+    try{return td.decode(await aesDec(MKKEY,p.iv,p.data));}catch(e){return null;}
+  },
+  clearPendingRotation:async()=>{
+    const m=Object.assign({},MEM[META_KEY]||{});
+    if(!m.pendingDriveRotation)return false;
+    delete m.pendingDriveRotation; MEM[META_KEY]=m;
+    await flushPersist(); return true;
   }
 };
 /* استيراد من ملف البرنامج القديم / نسخة احتياطية (storage/importer.js):
@@ -1163,7 +1432,7 @@ window.__vault={
 window.__appImport=async function(plain,mkRaw,pass,rec){
   MEM=(plain&&plain.ls)||{}; MK=mkRaw;
   MKKEY=await crypto.subtle.importKey('raw',MK,{name:'AES-GCM'},false,['encrypt','decrypt']);
-  VPASS=pass;
+  VPASS=pass; SESSION_BIO=false;
   if(rec) NSLS.setItem('rec_wrap_v1',JSON.stringify(rec));
   try{await importPlainFiles((plain&&plain.files)||[]);}
   catch(e){alert('اتستوردت البيانات، بس ملفات العملاء ما اتحفظتش على الجهاز ده (IndexedDB مش متاح).');}
@@ -1171,7 +1440,7 @@ window.__appImport=async function(plain,mkRaw,pass,rec){
   await afterUnlock('import');
   $('lMsg').textContent=''; $('lPass').value='';
   $('loginScreen').classList.add('hidden');
-  showEntry(); musicStart(); armAutoLock();
+  showEntry(); musicStart(); armAutoLock(); try{if(window.__bioAfterLogin)window.__bioAfterLogin();}catch(e){}
 };
 /* ---------- نسخة احتياطية مشفرة ---------- */
 async function exportBackup(){
@@ -1306,12 +1575,12 @@ const bookKey=n=>'book_s'+n;
 const BOOK_EMPTY='اضغط هنا لإضافة الكراسة (PDF أو صور)';
 let bookList=[], bookSheet=1;
 function refreshBookBox(){
-  const n=curSheet, b=$('bookBox'); if(n===3||!b) return;
+  const n=curSheet, b=$('bookBox'); if(!b) return;
   getFiles(bookKey(n)).then(l=>{ if(curSheet===n) b.textContent=(l&&l.length)?'📖 '+l.length+' ملف — اضغط للعرض أو الإضافة':BOOK_EMPTY; }).catch(()=>{});
 }
 function pickB(){$('inBook').click();}
 async function openSheetBook(){
-  const n=curSheet; if(n===3) return;
+  const n=curSheet;
   try{ bookList=(await getFiles(bookKey(n)))||[]; }catch(e){ alert('تعذّر فتح الكراسة، جرّب تاني'); return; }
   bookSheet=n; renderBookDialog();
 }
@@ -1418,6 +1687,94 @@ function clearSite(){
   const m=siteMap(); delete m[curSheet]; save(SITE_KEY,m); closeModal(); refreshSiteBox();
 }
 
+
+
+/* ---------- التحقق من التحديثات (Ahmed, 2026-12-25) ----------
+   Manual check only: never auto-downloads or auto-installs. The
+   manifest is fetched no-store from the official GitHub Pages path;
+   an apkUrl anywhere else is rejected. On Android the download opens
+   the browser and Android itself asks for install confirmation; on
+   web/PWA a newer version is picked up by reloading the page. */
+const APP_VERSION_CODE=20;
+const APP_VERSION_NAME='2.1';
+const UPDATE_MANIFEST_URL='https://okashaa304-hub.github.io/housing-app/app/version.json';
+const UPDATE_APK_PREFIX='https://okashaa304-hub.github.io/housing-app/app/downloads/';
+function validateUpdateManifest(m){
+  if(!m||typeof m!=='object'||Array.isArray(m)) return null;
+  if(!Number.isInteger(m.versionCode)||m.versionCode<=0) return null;
+  if(typeof m.versionName!=='string'||!m.versionName.trim()||m.versionName.length>32) return null;
+  if(typeof m.apkUrl!=='string'||!m.apkUrl.startsWith(UPDATE_APK_PREFIX)
+     ||!m.apkUrl.endsWith('.apk')||m.apkUrl.includes('..')
+     ||/[\s"'<>]/.test(m.apkUrl)) return null;
+  const notes=(typeof m.notes==='string')?m.notes.slice(0,500):'';
+  return {versionCode:m.versionCode,versionName:m.versionName.trim(),apkUrl:m.apkUrl,notes};
+}
+function updateStateFor(manifest,currentCode){
+  const v=validateUpdateManifest(manifest);
+  if(!v) return {state:'invalid'};
+  const cur=(currentCode===undefined)?APP_VERSION_CODE:currentCode;
+  if(v.versionCode>cur) return {state:'newer',manifest:v};
+  if(v.versionCode<cur) return {state:'older',manifest:v};
+  return {state:'latest',manifest:v};
+}
+async function fetchUpdateManifest(fetchImpl,timeoutMs){
+  const f=fetchImpl||((u,o)=>fetch(u,o));
+  const ctl=(typeof AbortController!=='undefined')?new AbortController():null;
+  const timer=ctl?setTimeout(()=>ctl.abort(),timeoutMs||10000):null;
+  try{
+    const res=await f(UPDATE_MANIFEST_URL,{cache:'no-store',signal:ctl?ctl.signal:undefined});
+    if(!res||!res.ok) throw new Error('HTTP '+((res&&res.status)||'?'));
+    return await res.json();
+  }finally{ if(timer) clearTimeout(timer); }
+}
+const isNativeApp=()=>!!(window.AndroidDrive||window.AndroidBio
+  ||(window.Capacitor&&window.Capacitor.isNativePlatform&&window.Capacitor.isNativePlatform()));
+function updateModal(html){
+  $('modalHost').innerHTML='<div class="modal" onclick="if(event.target===this)closeModal()"><div class="box" style="min-width:min(460px,92vw);text-align:center">'+html+'</div></div>';
+}
+async function checkForUpdates(){
+  updateModal('<b style="font-size:18px;color:var(--navy)">التحقق من التحديثات</b>'
+    +'<div style="margin:12px 0;font-size:15px;color:#345">جارٍ التحقق…<br>نسختك الحالية: '+esc(APP_VERSION_NAME)+' ('+APP_VERSION_CODE+')</div>');
+  let manifest;
+  try{ manifest=await fetchUpdateManifest(); }
+  catch(e){
+    const reason=(e&&e.name==='AbortError')?'انتهت مهلة الاتصال'
+      :(!navigator.onLine?'مفيش اتصال بالإنترنت':('تعذّر الوصول لملف التحديثات: '+((e&&e.message)||e)));
+    updateModal('<b style="font-size:18px;color:#b00020">تعذّر التحقق من التحديثات</b>'
+      +'<div style="margin:12px 0;font-size:15px;color:#345;line-height:1.9">'+esc(reason)+'<br>اتأكد من النت وجرّب تاني.</div>'
+      +'<button class="btn b-black" style="width:auto;padding:8px 26px;font-size:16px" onclick="closeModal()">إغلاق</button>');
+    return;
+  }
+  const r=updateStateFor(manifest);
+  if(r.state==='invalid'){
+    updateModal('<b style="font-size:18px;color:#b00020">ملف التحديثات غير صالح</b>'
+      +'<div style="margin:12px 0;font-size:15px;color:#345">البيانات اللي وصلت مش سليمة، فمش هننزّل أي حاجة.</div>'
+      +'<button class="btn b-black" style="width:auto;padding:8px 26px;font-size:16px" onclick="closeModal()">إغلاق</button>');
+    return;
+  }
+  if(r.state!=='newer'){
+    updateModal('<b style="font-size:18px;color:#0a6b3a">انت على أحدث نسخة ✔</b>'
+      +'<div style="margin:12px 0;font-size:15px;color:#345">نسختك الحالية: '+esc(APP_VERSION_NAME)+' ('+APP_VERSION_CODE+')</div>'
+      +'<button class="btn b-black" style="width:auto;padding:8px 26px;font-size:16px" onclick="closeModal()">إغلاق</button>');
+    return;
+  }
+  const v=r.manifest;
+  const action=isNativeApp()
+    ? '<button class="btn b-green" style="width:auto;padding:8px 22px;font-size:16px" onclick="downloadUpdate()">تنزيل وتثبيت التحديث</button>'
+    : '<button class="btn b-green" style="width:auto;padding:8px 22px;font-size:16px" onclick="location.reload()">تحديث الصفحة الآن</button>';
+  window.__pendingUpdate=v;
+  updateModal('<b style="font-size:18px;color:var(--navy)">فيه نسخة جديدة متاحة</b>'
+    +'<div style="margin:12px 0;font-size:15px;color:#345;line-height:1.9">النسخة الجديدة: <b>'+esc(v.versionName)+' ('+v.versionCode+')</b>'
+    +(v.notes?'<br>'+esc(v.notes):'')
+    +'<br>نسختك الحالية: '+esc(APP_VERSION_NAME)+' ('+APP_VERSION_CODE+')</div>'
+    +'<div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">'+action
+    +'<button class="btn b-black" style="width:auto;padding:8px 22px;font-size:16px" onclick="closeModal()">لاحقاً</button></div>');
+}
+function downloadUpdate(){
+  const v=window.__pendingUpdate;
+  if(!v||!validateUpdateManifest(v)) return; /* re-validate before leaving */
+  window.location.href=v.apkUrl; /* browser downloads; Android confirms install */
+}
 
 /* ---------- الشريط الإعلاني (الكلام رايح جاي) ---------- */
 const AD_KEY='ad_bar_v1', AD_DEF='المهندس لخدمات الاسكان • خبرة • مصداقية • إنجاز';

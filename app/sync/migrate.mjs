@@ -35,6 +35,15 @@ const DATA_FIELDS = ['id', 'name', 'phone', 'ad', 'wa', 'city', 'reg',
   'paid', 'cert', 'pass', 'email', 'reason', 'follow', 'fcount'];
 
 export function sheetOfData(data) {
+  /* Intentional backward compatibility (eight sheets, 2026-12-25):
+     every sheet except grievances syncs as sheet='main' with the ad
+     value (exact sheet name or legacy label) preserved in data; the
+     grievances sheet (ad containing تظلمات, incl. the renamed
+     «التظلمات (9) (2027)») syncs as 'grievances' as before. No new
+     sync sheet enum/schema, so old versions validate/merge the vault
+     normally and show new-sheet clients under their social sheet
+     temporarily; updated devices derive the exact sheet from data.ad
+     in the UI (sheetOf in ui/app.js). */
   return String((data && data.ad) || '').includes('تظلمات')
     ? 'grievances' : 'main';
 }

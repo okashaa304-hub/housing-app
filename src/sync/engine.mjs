@@ -24,7 +24,9 @@ import {
   serializeEnvelope,
 } from './crypto.mjs';
 import { mergeVaults } from './merge.mjs';
-import { backupNameFor, planBackupRotation, BACKUP_KEEP } from './backup.mjs';
+import {
+  backupNameFor, planBackupRotation, preReplaceBackupNameFor, BACKUP_KEEP,
+} from './backup.mjs';
 import { DirtyQueue, SyncStateMachine, SYNC_STATES } from './state.mjs';
 import {
   createRecord,
@@ -41,9 +43,26 @@ import {
   VAULT_FILE_NAME,
 } from '../drive/adapter.mjs';
 
+/* app19: replacing an unopenable Drive vault failed at a named stage.
+ * `stage` is 'openable' (refused: the vault DOES open — sync normally
+ * instead), 'backup' (nothing on Drive was touched), 'upload' or
+ * 'verify' (the pre-replace backup exists under `backupName`).
+ * Local data is untouched in every case. */
+export class DriveReplaceError extends Error {
+  constructor(message, { stage, backupName = null, cause } = {}) {
+    super(message);
+    this.name = 'DriveReplaceError';
+    this.code = 'DRIVE_REPLACE_FAILED';
+    this.stage = stage;
+    this.backupName = backupName;
+    if (cause) this.cause = cause;
+  }
+}
+
 export class SyncEngine {
   #drive;
   #password;
+  #previousPassword = null;
   #masterKeyRaw = null;
   #envelopeExtra = undefined;
   #now;
@@ -56,6 +75,7 @@ export class SyncEngine {
     drive,
     deviceId,
     password,
+    previousPassword = null, // app18 rotation: decrypt old, encrypt new
     vault = createVault(),
     baseVersions = {},
     basePrefs = undefined,
@@ -75,6 +95,7 @@ export class SyncEngine {
     if (!validateVault(vault)) throw new TypeError('vault غير صالحة');
     this.deviceId = deviceId;
     this.#password = password;
+    this.#previousPassword = previousPassword || null;
     this.vault = structuredClone(vault);
     this.baseVersions = { ...baseVersions };
     this.basePrefs = basePrefs === undefined ? undefined : structuredClone(basePrefs);
@@ -284,14 +305,29 @@ export class SyncEngine {
           });
           return {
             status: 'created', uploaded: true, backupName: null,
-            conflicts: [], restarts,
+            conflicts: [], restarts, rotated: false,
           };
         }
 
         const envelope = deserializeEnvelope(remoteFile.content);
-        const { vault: remoteVault, masterKeyRaw } = await decryptVault(
-          envelope, this.#password,
-        );
+        let remoteVault, masterKeyRaw, rotated = false;
+        try {
+          ({ vault: remoteVault, masterKeyRaw } = await decryptVault(
+            envelope, this.#password,
+          ));
+        } catch (e) {
+          /* app18 password rotation: the Drive vault may still be
+             encrypted with the previous password (held in memory /
+             ciphertext only). Decrypt with it, then re-upload merged
+             encrypted with the current password below — even when no
+             record changed. Master key + rec wrap carry over. */
+          if (!e || e.code !== 'WRONG_PASSWORD' || !this.#previousPassword
+              || this.#previousPassword === this.#password) throw e;
+          ({ vault: remoteVault, masterKeyRaw } = await decryptVault(
+            envelope, this.#previousPassword,
+          ));
+          rotated = true;
+        }
         this.#masterKeyRaw = masterKeyRaw;
         if (!validateVault(remoteVault)) {
           throw new TypeError('خزنة Drive فيها بيانات غير صالحة');
@@ -308,12 +344,13 @@ export class SyncEngine {
           return {
             status: 'schema-pause', uploaded: false, backupName: null,
             conflicts: [], restarts, message: result.message,
+            rotated: false,
           };
         }
 
         let backupName = null;
         let uploaded = false;
-        if (!vaultsEqual(result.merged, remoteVault)) {
+        if (rotated || !vaultsEqual(result.merged, remoteVault)) {
           // Backup the previous remote ciphertext before changing it.
           backupName = await this.#writeBackup(remoteFile.content);
           // Carry the secret-phrase recovery wrap over untouched.
@@ -340,6 +377,7 @@ export class SyncEngine {
           backupName,
           conflicts: result.conflicts,
           restarts,
+          rotated: rotated && uploaded,
         };
       }
     } catch (e) {
@@ -362,6 +400,131 @@ export class SyncEngine {
           conflicts: this.conflicts, restarts,
         };
       }
+      this.stateMachine.set(SYNC_STATES.ERROR);
+      throw e;
+    }
+  }
+
+  /**
+   * app19 (Ahmed approved 2026-12-25: «بيانات الفون كاملة واستبدل خزنة
+   * Drive بيها»): the Drive vault is encrypted with a password nobody
+   * remembers, so sync can never open it. Replace it with THIS
+   * device's vault under the current (unified) password — but only
+   * after copying the old ciphertext verbatim to a dated
+   * «قبل-الاستبدال» file that backup rotation never deletes, and
+   * verify the new vault by re-downloading and decrypting it.
+   * Refuses outright if the remote vault opens with the current or
+   * the pending-rotation previous password (normal sync/rotation is
+   * the right path then). Local data is never modified here.
+   * @returns {Promise<{status:'replaced', uploaded:true,
+   *   backupName:string|null, recordCount:number, conflicts:[]}>}
+   */
+  async replaceRemoteVault() {
+    this.stateMachine.set(SYNC_STATES.SYNCING);
+    let backupName = null;
+    try {
+      await this.#drive.ensureFolder();
+      const remoteFile = await this.#drive.download(VAULT_FILE_NAME);
+
+      if (remoteFile) {
+        // Guard: never replace a vault we can actually open.
+        let envelope = null;
+        try { envelope = deserializeEnvelope(remoteFile.content); } catch (e) { /* unreadable: backup copy below still preserves it */ }
+        if (envelope) {
+          for (const pass of [this.#password, this.#previousPassword]) {
+            if (!pass) continue;
+            try {
+              await decryptVault(envelope, pass);
+              throw new DriveReplaceError(
+                'خزنة Drive بتتفتح بكلمة السر الحالية — زامن عادي بدل الاستبدال',
+                { stage: 'openable' },
+              );
+            } catch (e) {
+              if (e instanceof DriveReplaceError) throw e;
+              if (!e || e.code !== 'WRONG_PASSWORD') throw e;
+            }
+          }
+        }
+
+        // (1)+(2) Copy the old ciphertext verbatim, then prove the
+        // copy is really there (id/size + byte-identical re-download)
+        // BEFORE the original vault file is touched at all.
+        try {
+          const names = (await this.#drive.listFiles()).map((f) => f.name);
+          backupName = preReplaceBackupNameFor(this.#now(), names);
+          const up = await this.#drive.upload(backupName, remoteFile.content, {
+            expectedRevision: null,
+          });
+          if (!up || !up.revision
+              || (up.size !== undefined && up.size !== remoteFile.content.length)) {
+            throw new Error('رفع النسخة الاحتياطية ما تأكدش');
+          }
+          const check = await this.#drive.download(backupName);
+          if (!check || check.content !== remoteFile.content) {
+            throw new Error('النسخة الاحتياطية على Drive مش مطابقة للخزنة القديمة');
+          }
+        } catch (e) {
+          throw new DriveReplaceError(
+            'تعذّر حفظ نسخة احتياطية من خزنة Drive القديمة — ما لمسناش الخزنة الأصلية ولا بيانات الجهاز، اتأكد من النت وحاول تاني',
+            { stage: 'backup', backupName, cause: e },
+          );
+        }
+      }
+
+      // (3) Upload this device's full vault (records incl. tombstones,
+      // prefs, rec wrap via envelopeExtra) under the current password.
+      // expectedRevision guards against the other device writing in
+      // between: on conflict we stop — its newer vault is preserved
+      // and the pre-replace backup exists.
+      const content = await this.#encrypt(this.vault, this.#envelopeExtra);
+      try {
+        await this.#drive.upload(VAULT_FILE_NAME, content, {
+          expectedRevision: remoteFile ? remoteFile.revision : null,
+        });
+      } catch (e) {
+        throw new DriveReplaceError(
+          'تعذّر رفع خزنة الجهاز على Drive — بيانات الجهاز زي ما هي'
+            + (backupName ? ' والنسخة الاحتياطية من الخزنة القديمة محفوظة على Drive' : ''),
+          { stage: 'upload', backupName, cause: e },
+        );
+      }
+
+      // (4) Verify: re-download, decrypt with the current password,
+      // record count (incl. tombstones) must match this device.
+      try {
+        const back = await this.#drive.download(VAULT_FILE_NAME);
+        if (!back) throw new Error('الخزنة الجديدة مش موجودة على Drive بعد الرفع');
+        const { vault: remoteVault } = await decryptVault(
+          deserializeEnvelope(back.content), this.#password,
+        );
+        if (!validateVault(remoteVault)
+            || remoteVault.records.length !== this.vault.records.length
+            || !vaultsEqual(remoteVault, this.vault)) {
+          throw new Error('الخزنة الجديدة على Drive مش مطابقة لبيانات الجهاز');
+        }
+      } catch (e) {
+        throw new DriveReplaceError(
+          'اترفعت خزنة جديدة على Drive بس التحقق منها ما نجحش — بيانات الجهاز سليمة'
+            + (backupName ? ' والنسخة الاحتياطية من الخزنة القديمة محفوظة على Drive' : '')
+            + '، ابعت صورة الشاشة دي لسند',
+          { stage: 'verify', backupName, cause: e },
+        );
+      }
+
+      // (5) Device and Drive now agree under the unified password.
+      this.#previousPassword = null;
+      this.#afterSuccessfulSync(this.vault, {
+        baseVersions: Object.fromEntries(
+          this.vault.records.map((r) => [r.id, r.version]),
+        ),
+        conflicts: [],
+        prefsConflict: null,
+      });
+      return {
+        status: 'replaced', uploaded: true, backupName,
+        recordCount: this.vault.records.length, conflicts: [],
+      };
+    } catch (e) {
       this.stateMachine.set(SYNC_STATES.ERROR);
       throw e;
     }
